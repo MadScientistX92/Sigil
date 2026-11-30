@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 from datetime import date
 
-RULESET_VERSION = "2026-11-23"
+RULESET_VERSION = "2026-11-30"
 
 # Controls Sigil can apply or check
 C2PA = "c2pa_manifest"            # signed, machine-readable provenance metadata
@@ -158,8 +158,13 @@ RULES: tuple[Rule, ...] = (
         summary=("Generative AI services must notify users in advance and mark outputs as AI-generated; "
                  "an invisible watermark is acceptable for ordinary content."),
         applies_if="You offer a generative AI service to users in Korea.",
-        penalty="Administrative fines (suspended during the one-year grace period).",
-        sources=("https://www.eweek.com/news/south-korea-ai-basic-act-labeling-law/",),
+        penalty=("Up to KRW 30M administrative fine for skipping the advance user notice (Art. 43(1)). "
+                 "Labeling failures lead to a corrective order first (Art. 40(3)); a fine applies only if "
+                 "the order is not followed. MSIT says it will defer fact-finding and fines for at least "
+                 "one year from 2026-01-22 (ministry policy, not statute; an extension is under discussion)."),
+        sources=("https://shinkim.com/eng/media/newsletter/3117",
+                 "https://www.cooley.com/news/insight/2026/2026-01-27-south-koreas-ai-basic-act-overview-and-key-takeaways",
+                 "https://www.eweek.com/news/south-korea-ai-basic-act-labeling-law/"),
     ),
     Rule(
         id="kr.aibasic.31.deepfake",
@@ -173,8 +178,12 @@ RULES: tuple[Rule, ...] = (
         deepfake_only=True,
         summary="Realistic content that is hard to tell from reality must carry a clearly visible notice.",
         applies_if="Your output is realistic enough to be mistaken for real people or events.",
-        penalty="Administrative fines (suspended during the one-year grace period).",
-        sources=("https://www.eweek.com/news/south-korea-ai-basic-act-labeling-law/",),
+        penalty=("Corrective order first (Art. 40(3)); up to KRW 30M fine only if the order is not "
+                 "followed (Art. 43(1)). MSIT says it will defer fact-finding and fines for at least one "
+                 "year from 2026-01-22 (ministry policy, not statute)."),
+        sources=("https://shinkim.com/eng/media/newsletter/3117",
+                 "https://www.cooley.com/news/insight/2026/2026-01-27-south-koreas-ai-basic-act-overview-and-key-takeaways",
+                 "https://www.eweek.com/news/south-korea-ai-basic-act-labeling-law/"),
     ),
 )
 

@@ -57,6 +57,7 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
   `/v1/verify` as audio. Measured: CRF 32 + 0.5x downscale + AAC 96k (frame mark gone) still caught via audio on
   12 s clips 12/12, on 8 s clips ~9/12 (two lossy AAC passes). README video section, API table and Honest limits
   updated. 7 new tests in `tests/test_video_audio.py`. 90 passing tests
+- **2026-11-30**: ruleset 2026-11-30. Korea `kr.aibasic.31` / `kr.aibasic.31.deepfake`: corrected the penalty text. Per Shin & Kim (2026-02-11) and Cooley (2026-01-27), Art. 43(1) fines (up to KRW 30M) cover the advance user notice, the domestic representative and ignored corrective orders; labeling failures (Art. 31(2)/(3)) get a corrective order first (Art. 40(3)). The one-year fine deferral is MSIT policy, not statute; a 2026-11-25 study-group meeting discussed extending it, no decision (TechTimes 2026-11-25), so `grace_until` stays 2027-01-22. Added the two law-firm sources; site table updated. Dates and controls unchanged. EU (pre-Aug-2026 systems' Art. 50(2) grace ends 2026-12-02), California, India (no new binding rule; 2026-10-08 advisory already noted): no rule changes found. 90 passing tests
 
 ## Next (in priority order)
 1. Hosted public detector (free tier on Fly.io, Render or Hugging Face Spaces) so `/verify` has a public URL
