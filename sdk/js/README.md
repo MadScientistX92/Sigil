@@ -31,6 +31,8 @@ Keep the API key on the server. Only `verify`, `rules` and `record` are safe to 
 | Method | Server route | Key |
 |---|---|---|
 | `markImage(file, { provider, system, jurisdictions?, deepfake?, visibleLabel?, labelLang?, outputFormat?, composite? })` → `{ data, contentType, contentId, receipt }` | `POST /v1/mark/image` | yes |
+| `markVideo(file, { provider, system, jurisdictions?, deepfake?, visibleLabel?, labelLang?, composite? })` → `{ data, contentType, contentId, receipt }` (always `video/mp4`) | `POST /v1/mark/video` | yes |
+| `markAudio(file, { provider, system, jurisdictions?, deepfake?, outputFormat? })` → `{ data, contentType, contentId, receipt }` (`outputFormat`: `WAV`, `FLAC`, `MP3`, `M4A`; default keeps the input format, else WAV) | `POST /v1/mark/audio` | yes |
 | `markText(text, { provider, system, disclose?, labelLang? })` → `{ text, receipt }` | `POST /v1/mark/text` | yes |
 | `verify(fileOrText, { jurisdictions?, deepfake?, monthlyUsers? })` → report | `POST /v1/verify` | optional (higher rate limit) |
 | `rules({ modality?, jurisdictions?, deepfake?, monthlyUsers? })` | `GET /v1/rules` | no |
@@ -42,13 +44,27 @@ Keep the API key on the server. Only `verify`, `rules` and `record` are safe to 
 comma-separated string and defaults to all four.
 
 Every non-2xx response throws `SigilError` with `status`, `detail` and, on 429, `retryAfter` (seconds). After a
-`verify` call, `sigil.lastRateLimit` holds `{ limit, remaining }`. `timeoutMs` (default 30000) aborts slow requests.
+`verify` call, `sigil.lastRateLimit` holds `{ limit, remaining }`. `timeoutMs` (default 30000) aborts slow requests;
+`markVideo` and `markAudio` wait at least 5 minutes (`MEDIA_TIMEOUT_MS`) because the server re-encodes the whole
+file, and every mark call takes its own `timeoutMs` to override that. Uploads are capped at 25 MB / 10 minutes
+by the server.
+
+Audio deepfakes: Sigil watermarks and signs the file but does not add an audible disclosure. When a rule needs
+one, `receipt.still_required` says so; play or prepend your own spoken notice. `verify` on a video reports
+`watermark.found_in` (`"frames"` and/or `"audio"`).
+
+```ts
+const voice = await sigil.markAudio(wav, { provider: "Acme AI", system: "acme-tts", deepfake: true, outputFormat: "MP3" });
+if (Object.keys(voice.receipt.still_required).length) {
+  // e.g. EU Art. 50(4) / Korea: add an audible "this voice is AI-generated" notice in your player
+}
+```
 
 ## Tests
 
 ```bash
 npm test                     # unit tests with a fake fetch
-pytest -q tests/test_js_sdk.py   # from the repo root: unit + end-to-end against a live server
+pytest -q tests/test_js_sdk.py   # from the repo root: unit + end-to-end against a live server (audio/video e2e needs ffmpeg)
 ```
 
 Apache-2.0.

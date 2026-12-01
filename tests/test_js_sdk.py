@@ -14,6 +14,8 @@ import pytest
 
 from test_sigil import _img
 
+FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
 SDK = Path(__file__).resolve().parent.parent / "sdk" / "js"
 pytestmark = pytest.mark.skipif(not (shutil.which("node") and (shutil.which("tsc") or (SDK / "node_modules").exists())),
                                 reason="node + typescript needed for the JS SDK tests")
@@ -68,3 +70,16 @@ def test_js_sdk_end_to_end(built, server, tmp_path):
                        timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "e2e ok" in r.stdout
+
+
+@pytest.mark.skipif(not FFMPEG, reason="ffmpeg/ffprobe not installed")
+def test_js_sdk_media_end_to_end(built, server, tmp_path):
+    from test_audio import _speech, _write
+    from test_video import _clip
+    wav = _write(tmp_path / "voice.wav", _speech(), 24000)
+    mp4 = tmp_path / "clip.mp4"
+    _clip(mp4)
+    r = subprocess.run(["node", "test/e2e_media.mjs", server, "dev", str(wav), str(mp4)], cwd=built,
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "e2e media ok" in r.stdout

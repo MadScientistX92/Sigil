@@ -96,3 +96,76 @@ test("keys and usage hit the right paths", async () => {
 test("decodeReceipt round-trips", () => {
   assert.deepEqual(decodeReceipt(b64('{"content_id":"z"}')), { content_id: "z" });
 });
+
+function markResponse(contentType, contentId = "m1") {
+  const receipt = { content_id: contentId, modality: "x", controls_applied: [], rules: [], still_required: {},
+                    verify_url: null, ruleset: "r" };
+  return () => new Response(new Uint8Array([4, 5]), { headers: {
+    "content-type": contentType, "x-sigil-content-id": contentId, "x-sigil-receipt": b64(JSON.stringify(receipt)) } });
+}
+
+test("markVideo posts the video form fields to /v1/mark/video", async () => {
+  const f = fakeFetch(markResponse("video/mp4", "v1"));
+  const s = new Sigil({ apiKey: "k", fetch: f });
+  const out = await s.markVideo(new Uint8Array([1]), { provider: "Acme", system: "vid", systemVersion: "2",
+    jurisdictions: "eu", deepfake: true, visibleLabel: true, labelLang: "ko", composite: true, filename: "c.mp4" });
+  assert.equal(out.contentType, "video/mp4");
+  assert.equal(out.contentId, "v1");
+  assert.deepEqual([...out.data], [4, 5]);
+  const { url, init } = f.calls[0];
+  assert.equal(url, "http://localhost:8000/v1/mark/video");
+  assert.equal(init.headers.Authorization, "Bearer k");
+  const fd = init.body;
+  assert.deepEqual(Object.fromEntries([...fd.entries()].filter(([k]) => k !== "file")), {
+    provider: "Acme", system: "vid", system_version: "2", jurisdictions: "eu", deepfake: "true",
+    visible_label: "true", label_lang: "ko", composite: "true" });
+  assert.equal(fd.get("file").name, "c.mp4");
+  assert.equal(fd.get("output_format"), null);  // video is always MP4
+});
+
+test("markAudio posts output_format and leaves image-only fields out", async () => {
+  const f = fakeFetch(markResponse("audio/mpeg", "a1"));
+  const s = new Sigil({ apiKey: "k", fetch: f });
+  const out = await s.markAudio(new ArrayBuffer(3), { provider: "Acme", system: "tts", outputFormat: "MP3" });
+  assert.equal(out.contentType, "audio/mpeg");
+  assert.equal(out.receipt.content_id, "a1");
+  const { url, init } = f.calls[0];
+  assert.equal(url, "http://localhost:8000/v1/mark/audio");
+  const fd = init.body;
+  assert.equal(fd.get("output_format"), "MP3");
+  assert.equal(fd.get("jurisdictions"), "eu,ca,in,kr");
+  for (const k of ["visible_label", "label_lang", "composite", "deepfake", "system_version"]) assert.equal(fd.get(k), null);
+  assert.equal(fd.get("file").name, "audio");
+});
+
+test("media marking needs a key and gets the longer default timeout", async () => {
+  const f = fakeFetch(markResponse("video/mp4"));
+  await assert.rejects(new Sigil({ fetch: f }).markVideo(new Uint8Array([1]), { provider: "a", system: "b" }),
+    (e) => e instanceof SigilError && e.status === 401);
+  assert.equal(f.calls.length, 0);
+
+  const delays = [];
+  const orig = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms) => { delays.push(ms); return orig(fn, 0x7fffffff); };
+  try {
+    const s = new Sigil({ apiKey: "k", fetch: f });             // client default 30 s
+    await s.markImage(new Uint8Array([1]), { provider: "a", system: "b" });
+    await s.markVideo(new Uint8Array([1]), { provider: "a", system: "b" });
+    await s.markAudio(new Uint8Array([1]), { provider: "a", system: "b", timeoutMs: 1234 });
+    await new Sigil({ apiKey: "k", fetch: f, timeoutMs: 900000 }).markAudio(new Uint8Array([1]), { provider: "a", system: "b" });
+    const before = delays.length;
+    await new Sigil({ apiKey: "k", fetch: f, timeoutMs: 0 }).markVideo(new Uint8Array([1]), { provider: "a", system: "b" });
+    assert.equal(delays.length, before);                      // 0 disables the timer entirely
+  } finally {
+    globalThis.setTimeout = orig;
+  }
+  assert.deepEqual(delays, [30000, 300000, 1234, 900000]);
+});
+
+test("a per-call timeout aborts the request", async () => {
+  const f = fakeFetch((url, init) => new Promise((_, reject) =>
+    init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")))));
+  const s = new Sigil({ apiKey: "k", fetch: f });
+  await assert.rejects(s.markAudio(new Uint8Array([1]), { provider: "a", system: "b", timeoutMs: 20 }),
+    (e) => e.name === "AbortError");
+});

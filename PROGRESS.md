@@ -58,6 +58,13 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
   12 s clips 12/12, on 8 s clips ~9/12 (two lossy AAC passes). README video section, API table and Honest limits
   updated. 7 new tests in `tests/test_video_audio.py`. 90 passing tests
 - **2026-11-30**: ruleset 2026-11-30. Korea `kr.aibasic.31` / `kr.aibasic.31.deepfake`: corrected the penalty text. Per Shin & Kim (2026-02-11) and Cooley (2026-01-27), Art. 43(1) fines (up to KRW 30M) cover the advance user notice, the domestic representative and ignored corrective orders; labeling failures (Art. 31(2)/(3)) get a corrective order first (Art. 40(3)). The one-year fine deferral is MSIT policy, not statute; a 2026-11-25 study-group meeting discussed extending it, no decision (TechTimes 2026-11-25), so `grace_until` stays 2027-01-22. Added the two law-firm sources; site table updated. Dates and controls unchanged. EU (pre-Aug-2026 systems' Art. 50(2) grace ends 2026-12-02), California, India (no new binding rule; 2026-10-08 advisory already noted): no rule changes found. 90 passing tests
+- **2026-12-01**: `markVideo` / `markAudio` in the JS SDK (Next #4 slice). Shared multipart helper for all mark
+  calls; per-call `timeoutMs` on every mark call, media calls default to at least 5 min (`MEDIA_TIMEOUT_MS`) since
+  the server re-encodes the file; `MarkVideoOptions` / `MarkAudioOptions` / `AudioFormat` types,
+  `watermark.found_in` typed on verify reports. 4 new unit tests, new `test/e2e_media.mjs` (mark + verify a WAV->FLAC
+  deepfake voice and an MP4 against a live server, metering, 401/422) driven by
+  `tests/test_js_sdk.py::test_js_sdk_media_end_to_end` (skipped without ffmpeg). SDK README + main README updated.
+  Also investigated audio speed-change tolerance (not shipped, see Next #4). 91 passing tests
 
 ## Next (in priority order)
 1. Hosted public detector (free tier on Fly.io, Render or Hugging Face Spaces) so `/verify` has a public URL
@@ -67,7 +74,11 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
 4. Audio/video follow-ups: listening test of the audio mark and a robustness run on real TTS/music clips
    (current numbers are from synthetic signals); audible
    disclosure for audio deepfakes (prepend a short spoken notice per language); speed/pitch tolerance
-   (search a time-scale factor like the image scale search); `markAudio` / `markVideo` in the JS SDK;
+   (2026-12-01 finding: estimating the speed factor from the whitened signal's autocorrelation at the ~1.5 s mark
+   period does NOT work: host self-similarity (repeated notes, pitch) outranks the mark's peak, true lag ranked
+   100s-1000s on music, ~30 on speech; a brute-force template search needs ~4e-5 steps, i.e. thousands of
+   candidates. Likely needs a scheme change: a coarse, low-rate keyed pilot (long slots) that tolerates ~0.5%
+   scale error for a coarse search, then the fine fold; or accept pitch-preserving tempo changes are out of scope);
    stronger video mark for re-encodes (embed at lower spatial frequency or spread the payload over several
    frames and soft-combine, which needs a per-frame-consistent scheme because QIM soft values don't average);
    background jobs for clips over 25 MB

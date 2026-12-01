@@ -5,6 +5,8 @@
  *   import { Sigil } from "@sigil-ai/sdk";
  *   const sigil = new Sigil({ apiKey: process.env.SIGIL_API_KEY, baseUrl: process.env.SIGIL_URL });
  *   const { data, receipt } = await sigil.markImage(png, { provider: "Acme AI", system: "acme-img" });
+ *   const clip = await sigil.markVideo(mp4, { provider: "Acme AI", system: "acme-video" });
+ *   const voice = await sigil.markAudio(wav, { provider: "Acme AI", system: "acme-tts", outputFormat: "MP3" });
  */
 
 export type Jurisdiction = "eu" | "ca" | "in" | "kr";
@@ -43,6 +45,8 @@ export interface MarkCommon {
   system: string;
   systemVersion?: string;
   jurisdictions?: Jurisdiction[] | string;
+  /** Abort this request after this many milliseconds (0 disables). Overrides the client's `timeoutMs`. */
+  timeoutMs?: number;
 }
 
 export interface MarkImageOptions extends MarkCommon {
@@ -57,12 +61,42 @@ export interface MarkImageOptions extends MarkCommon {
   filename?: string;
 }
 
-export interface MarkImageResult {
+export interface MarkFileResult {
   /** The marked file bytes. */
   data: Uint8Array;
   contentType: string;
   contentId: string;
   receipt: Receipt;
+}
+
+export type MarkImageResult = MarkFileResult;
+
+/**
+ * Video: every frame and the first audio track are watermarked, the result is re-encoded to H.264 MP4 and
+ * C2PA-signed. Marking runs at roughly real time for 720p, so these calls default to a 5 minute timeout.
+ */
+export interface MarkVideoOptions extends MarkCommon {
+  deepfake?: boolean;
+  monthlyUsers?: number;
+  /** "auto" (default) lets the rules decide whether a visible label is burned into the frames. */
+  visibleLabel?: boolean | "auto";
+  labelLang?: string;
+  composite?: boolean;
+  filename?: string;
+}
+
+export type AudioFormat = "WAV" | "FLAC" | "MP3" | "M4A";
+
+/**
+ * Audio: spread-spectrum watermark + C2PA. Sigil does not add an audible disclosure: for deepfake audio,
+ * `receipt.still_required` says when one is needed. Defaults to a 5 minute timeout.
+ */
+export interface MarkAudioOptions extends MarkCommon {
+  deepfake?: boolean;
+  monthlyUsers?: number;
+  /** Output container. Default: the input's format if it is one of these, otherwise WAV. */
+  outputFormat?: AudioFormat;
+  filename?: string;
 }
 
 export interface MarkTextOptions extends MarkCommon {
@@ -90,7 +124,15 @@ export interface VerifyReport {
   record: Record<string, unknown> | null;
   compliance?: Record<string, unknown>;
   c2pa?: Record<string, unknown>;
-  watermark?: { found: boolean; content_id?: string; [k: string]: unknown };
+  watermark?: {
+    found: boolean;
+    content_id?: string;
+    confidence?: number;
+    scheme?: string;
+    /** Video only: where the mark was found ("frames" and/or "audio"). */
+    found_in?: ("frames" | "audio")[];
+    [k: string]: unknown;
+  };
   match_score?: number;
   [k: string]: unknown;
 }
@@ -148,6 +190,8 @@ export class SigilError extends Error {
 }
 
 const DEFAULT_URL = "http://localhost:8000";
+/** Default timeout for video/audio marking, which re-encodes the whole file server-side. */
+export const MEDIA_TIMEOUT_MS = 300_000;
 
 function juris(j: Jurisdiction[] | string | undefined): string {
   if (j === undefined) return "eu,ca,in,kr";
@@ -197,13 +241,8 @@ export class Sigil {
   }
 
   /** Watermark + C2PA-sign + (if required) visibly label an image. Needs an API key. */
-  async markImage(file: FileInput, opts: MarkImageOptions): Promise<MarkImageResult> {
-    const fd = new FormData();
-    fd.append("file", toBlob(file), opts.filename ?? "image");
-    fd.append("provider", opts.provider);
-    fd.append("system", opts.system);
-    if (opts.systemVersion) fd.append("system_version", opts.systemVersion);
-    fd.append("jurisdictions", juris(opts.jurisdictions));
+  markImage(file: FileInput, opts: MarkImageOptions): Promise<MarkImageResult> {
+    const fd = this.markForm(file, opts, opts.filename ?? "image");
     if (opts.deepfake) fd.append("deepfake", "true");
     if (opts.monthlyUsers) fd.append("monthly_users", String(opts.monthlyUsers));
     if (opts.visibleLabel !== undefined && opts.visibleLabel !== "auto")
@@ -211,17 +250,28 @@ export class Sigil {
     if (opts.labelLang) fd.append("label_lang", opts.labelLang);
     if (opts.outputFormat) fd.append("output_format", opts.outputFormat);
     if (opts.composite) fd.append("composite", "true");
+    return this.markFile("/v1/mark/image", fd, opts.timeoutMs);
+  }
 
-    const res = await this.request("POST", "/v1/mark/image", { body: fd, auth: true });
-    const rh = res.headers.get("x-sigil-receipt");
-    if (!rh) throw new SigilError(res.status, "response is missing X-Sigil-Receipt");
-    const receipt = decodeReceipt(rh);
-    return {
-      data: new Uint8Array(await res.arrayBuffer()),
-      contentType: res.headers.get("content-type") ?? "application/octet-stream",
-      contentId: res.headers.get("x-sigil-content-id") ?? receipt.content_id,
-      receipt,
-    };
+  /** Watermark frames + soundtrack, re-encode to H.264 MP4, C2PA-sign. Needs an API key. */
+  markVideo(file: FileInput, opts: MarkVideoOptions): Promise<MarkFileResult> {
+    const fd = this.markForm(file, opts, opts.filename ?? "video");
+    if (opts.deepfake) fd.append("deepfake", "true");
+    if (opts.monthlyUsers) fd.append("monthly_users", String(opts.monthlyUsers));
+    if (opts.visibleLabel !== undefined && opts.visibleLabel !== "auto")
+      fd.append("visible_label", String(opts.visibleLabel));
+    if (opts.labelLang) fd.append("label_lang", opts.labelLang);
+    if (opts.composite) fd.append("composite", "true");
+    return this.markFile("/v1/mark/video", fd, opts.timeoutMs ?? this.mediaTimeout());
+  }
+
+  /** Watermark audio (WAV/FLAC/MP3/M4A out) and C2PA-sign it. Needs an API key. */
+  markAudio(file: FileInput, opts: MarkAudioOptions): Promise<MarkFileResult> {
+    const fd = this.markForm(file, opts, opts.filename ?? "audio");
+    if (opts.deepfake) fd.append("deepfake", "true");
+    if (opts.monthlyUsers) fd.append("monthly_users", String(opts.monthlyUsers));
+    if (opts.outputFormat) fd.append("output_format", opts.outputFormat);
+    return this.markFile("/v1/mark/audio", fd, opts.timeoutMs ?? this.mediaTimeout());
   }
 
   /** Log a text fingerprint and optionally append a disclosure. Needs an API key. */
@@ -236,7 +286,7 @@ export class Sigil {
       label_lang: opts.labelLang ?? "en",
     };
     return this.json("POST", "/v1/mark/text", { body: JSON.stringify(body), auth: true,
-      contentType: "application/json" });
+      contentType: "application/json", timeoutMs: opts.timeoutMs });
   }
 
   /** Check a file (Blob/bytes) or a string of text. Public; a key raises the rate limit. */
@@ -277,6 +327,33 @@ export class Sigil {
     return this.json("GET", "/v1/evidence", { auth: true });
   }
 
+  private mediaTimeout(): number {
+    return this.timeoutMs > 0 ? Math.max(this.timeoutMs, MEDIA_TIMEOUT_MS) : 0;
+  }
+
+  private markForm(file: FileInput, opts: MarkCommon, filename: string): FormData {
+    const fd = new FormData();
+    fd.append("file", toBlob(file), filename);
+    fd.append("provider", opts.provider);
+    fd.append("system", opts.system);
+    if (opts.systemVersion) fd.append("system_version", opts.systemVersion);
+    fd.append("jurisdictions", juris(opts.jurisdictions));
+    return fd;
+  }
+
+  private async markFile(path: string, fd: FormData, timeoutMs?: number): Promise<MarkFileResult> {
+    const res = await this.request("POST", path, { body: fd, auth: true, timeoutMs });
+    const rh = res.headers.get("x-sigil-receipt");
+    if (!rh) throw new SigilError(res.status, "response is missing X-Sigil-Receipt");
+    const receipt = decodeReceipt(rh);
+    return {
+      data: new Uint8Array(await res.arrayBuffer()),
+      contentType: res.headers.get("content-type") ?? "application/octet-stream",
+      contentId: res.headers.get("x-sigil-content-id") ?? receipt.content_id,
+      receipt,
+    };
+  }
+
   private async json<T>(method: string, path: string, o: ReqOpts = {}): Promise<T> {
     return (await this.request(method, path, o)).json() as Promise<T>;
   }
@@ -288,8 +365,9 @@ export class Sigil {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
     if (o.contentType) headers["Content-Type"] = o.contentType;
-    const ctrl = this.timeoutMs > 0 ? new AbortController() : undefined;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), this.timeoutMs) : undefined;
+    const ms = o.timeoutMs ?? this.timeoutMs;
+    const ctrl = ms > 0 ? new AbortController() : undefined;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : undefined;
     try {
       const res = await this.fetchImpl(this.baseUrl + path, { method, headers, body: o.body, signal: ctrl?.signal });
       if (!res.ok) {
@@ -312,6 +390,7 @@ interface ReqOpts {
   body?: BodyInit;
   auth?: boolean;
   contentType?: string;
+  timeoutMs?: number;
 }
 
 export default Sigil;
