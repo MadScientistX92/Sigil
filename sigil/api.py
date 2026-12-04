@@ -9,13 +9,14 @@ import re
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from . import policy
 from .accounts import RateLimiter
 from . import audio, video
 from .core import MarkOptions, Sigil
+from .jobs import JobRunner
 
 MAX_BYTES = 25 * 1024 * 1024
 sigil = Sigil(os.environ.get("SIGIL_DATA", "data"), os.environ.get("SIGIL_PUBLIC_URL", "http://localhost:8000"))
@@ -29,6 +30,11 @@ VERIFY_RATE_KEYED = int(os.environ.get("SIGIL_VERIFY_RATE_KEYED", "600"))
 # Only trust X-Forwarded-For behind a proxy you control (Fly, Render, nginx), or clients can spoof it.
 TRUST_PROXY = os.environ.get("SIGIL_TRUST_PROXY", "") == "1"
 limiter = RateLimiter()
+# Background jobs (POST /v1/jobs/mark/video|audio) for clips too big or too slow for a synchronous request.
+JOB_MAX_BYTES = int(float(os.environ.get("SIGIL_JOB_MAX_MB", "200")) * 1024 * 1024)
+JOB_WORKERS = int(os.environ.get("SIGIL_JOB_WORKERS", "1"))
+JOB_TTL_HOURS = float(os.environ.get("SIGIL_JOB_TTL_HOURS", "24"))
+_runners: dict[int, JobRunner] = {}
 
 app = FastAPI(title="Sigil", version="0.1.0",
               description="Make AI output compliant with labeling laws in the EU, California, India and Korea.")
@@ -80,6 +86,14 @@ def _juris(s: str) -> tuple[str, ...]:
     if bad:
         raise HTTPException(400, f"unknown jurisdictions {bad}; use {list(policy.JURISDICTIONS)}")
     return js
+
+
+def _jobs() -> JobRunner:
+    """Job runner for the current engine (created on first use, so tests can swap ``sigil``)."""
+    r = _runners.get(id(sigil))
+    if r is None or r.sigil is not sigil:
+        r = _runners[id(sigil)] = JobRunner(sigil, JOB_WORKERS, JOB_TTL_HOURS)
+    return r
 
 
 async def _read(file: UploadFile) -> bytes:
@@ -172,6 +186,87 @@ async def mark_audio(file: UploadFile = File(...), provider: str = Form(...), sy
     rj = json.dumps(receipt.to_dict())
     return Response(out, media_type=audio.MIME.get(audio.sniff(out) or "", "audio/wav"), headers={
         "X-Sigil-Content-Id": receipt.content_id,
+        "X-Sigil-Receipt": base64.b64encode(rj.encode()).decode()})
+
+
+async def _submit_job(kind: str, file: UploadFile, opts: MarkOptions) -> JSONResponse:
+    runner = _jobs()
+    jid, d = runner.new_job_dir()
+    size = 0
+    try:
+        with open(d / "in", "wb") as f:
+            while chunk := await file.read(1 << 20):
+                size += len(chunk)
+                if size > JOB_MAX_BYTES:
+                    raise HTTPException(413, f"file too large ({JOB_MAX_BYTES // (1024 * 1024)} MB max for jobs)")
+                f.write(chunk)
+        if size == 0:
+            raise HTTPException(400, "empty file")
+    except HTTPException:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    job = runner.submit(jid, opts.org, kind, opts)
+    return JSONResponse(job | {"status_url": f"/v1/jobs/{jid}", "result_url": f"/v1/jobs/{jid}/result"},
+                        status_code=202, headers={"Location": f"/v1/jobs/{jid}"})
+
+
+@app.post("/v1/jobs/mark/video", status_code=202)
+async def job_mark_video(file: UploadFile = File(...), provider: str = Form(...), system: str = Form(...),
+                         system_version: str = Form(""), jurisdictions: str = Form("eu,ca,in,kr"),
+                         deepfake: bool = Form(False), monthly_users: int = Form(0),
+                         visible_label: str = Form("auto"), label_lang: str = Form("en"),
+                         composite: bool = Form(False), org: str = Depends(org_for)):
+    if not video.available():
+        raise HTTPException(501, "video support is not installed on this server (needs ffmpeg)")
+    opts = MarkOptions(provider=provider, system=system, system_version=system_version, org=org,
+                       jurisdictions=_juris(jurisdictions), deepfake=deepfake, monthly_users=monthly_users,
+                       visible_label=None if visible_label == "auto" else visible_label.lower() == "true",
+                       label_lang=label_lang, composite=composite)
+    return await _submit_job("video", file, opts)
+
+
+@app.post("/v1/jobs/mark/audio", status_code=202)
+async def job_mark_audio(file: UploadFile = File(...), provider: str = Form(...), system: str = Form(...),
+                         system_version: str = Form(""), jurisdictions: str = Form("eu,ca,in,kr"),
+                         deepfake: bool = Form(False), monthly_users: int = Form(0),
+                         output_format: str = Form(""), org: str = Depends(org_for)):
+    if not audio.available():
+        raise HTTPException(501, "audio support is not installed on this server (needs ffmpeg)")
+    opts = MarkOptions(provider=provider, system=system, system_version=system_version, org=org,
+                       jurisdictions=_juris(jurisdictions), deepfake=deepfake, monthly_users=monthly_users,
+                       output_format=output_format or None)
+    return await _submit_job("audio", file, opts)
+
+
+@app.get("/v1/jobs")
+def list_jobs(org: str = Depends(org_for)):
+    return {"jobs": _jobs().list(org)}
+
+
+@app.get("/v1/jobs/{job_id}")
+def get_job(job_id: str, org: str = Depends(org_for)):
+    job = _jobs().get(job_id, org)
+    if job is None:
+        raise HTTPException(404, "no such job (finished jobs are deleted after a while)")
+    return job
+
+
+@app.get("/v1/jobs/{job_id}/result")
+def job_result(job_id: str, org: str = Depends(org_for)):
+    runner = _jobs()
+    job = runner.get(job_id, org)
+    if job is None:
+        raise HTTPException(404, "no such job (finished jobs are deleted after a while)")
+    if job["status"] == "failed":
+        raise HTTPException(422, f"job failed: {job['error']}")
+    res = runner.result(job_id, org)
+    if res is None:
+        raise HTTPException(409, f"job is {job['status']}; poll /v1/jobs/{job_id}")
+    path, media_type, filename = res
+    rj = json.dumps(job["receipt"])
+    return FileResponse(path, media_type=media_type, filename=filename, headers={
+        "X-Sigil-Content-Id": job["content_id"],
         "X-Sigil-Receipt": base64.b64encode(rj.encode()).decode()})
 
 

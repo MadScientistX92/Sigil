@@ -27,8 +27,21 @@ assert.equal(vv.ai_generated, true);
 assert.equal(vv.watermark.content_id, clip.contentId);
 assert.ok(vv.watermark.found_in.includes("frames"));
 
+const job = await sigil.jobs.submitAudio(readFileSync(wavPath), { provider: "Acme AI", system: "acme-tts",
+  outputFormat: "MP3", filename: "voice.wav" });
+assert.equal(job.kind, "audio");
+const finished = await sigil.jobs.wait(job.id, { intervalMs: 100, timeoutMs: 120_000 });
+assert.equal(finished.status, "done", finished.error ?? "");
+const jobOut = await sigil.jobs.result(job.id);
+assert.equal(jobOut.contentType, "audio/mpeg");
+assert.equal(jobOut.contentId, finished.content_id);
+const vj = await pub.verify(jobOut.data, { filename: "voice.mp3" });
+assert.equal(vj.watermark.content_id, finished.content_id);
+assert.deepEqual((await sigil.jobs.list()).map((j) => j.id), [job.id]);
+await assert.rejects(pub.jobs.get(job.id), (e) => e.status === 401);
+
 const u = await sigil.usage();
-assert.equal(u.metrics["mark.audio"], 1);
+assert.equal(u.metrics["mark.audio"], 2);
 assert.equal(u.metrics["mark.video"], 1);
 
 await assert.rejects(pub.markAudio(readFileSync(wavPath), { provider: "a", system: "b" }), (e) => e.status === 401);

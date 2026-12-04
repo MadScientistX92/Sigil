@@ -99,6 +99,33 @@ export interface MarkAudioOptions extends MarkCommon {
   filename?: string;
 }
 
+export type JobStatus = "queued" | "running" | "done" | "failed";
+
+/** A background mark job (`sigil.jobs`), for clips too big or slow for `markVideo` / `markAudio`. */
+export interface Job {
+  id: string;
+  kind: "video" | "audio";
+  status: JobStatus;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+  input_bytes: number;
+  content_id: string | null;
+  /** Set when `status` is "failed". */
+  error: string | null;
+  /** Set when `status` is "done". */
+  receipt?: Receipt;
+  /** Unix seconds after which the server deletes a finished job and its file. */
+  expires_at?: number;
+}
+
+export interface WaitOptions {
+  /** Poll interval (default 2000 ms). */
+  intervalMs?: number;
+  /** Give up after this long (default 30 min). */
+  timeoutMs?: number;
+}
+
 export interface MarkTextOptions extends MarkCommon {
   /** Append a localized "AI-generated" disclosure line. */
   disclose?: boolean;
@@ -231,6 +258,34 @@ export class Sigil {
       this.json("DELETE", `/v1/keys/${encodeURIComponent(id)}`, { auth: true }),
   };
 
+  /**
+   * Background jobs: upload (up to the server's job limit, 200 MB by default), get a job back at once, then
+   * `wait` and download the `result`. Use these for long clips or from functions with short execution limits.
+   */
+  readonly jobs = {
+    submitVideo: (file: FileInput, opts: MarkVideoOptions): Promise<Job> =>
+      this.json("POST", "/v1/jobs/mark/video", { body: this.videoForm(file, opts), auth: true,
+        timeoutMs: opts.timeoutMs ?? this.mediaTimeout() }),
+    submitAudio: (file: FileInput, opts: MarkAudioOptions): Promise<Job> =>
+      this.json("POST", "/v1/jobs/mark/audio", { body: this.audioForm(file, opts), auth: true,
+        timeoutMs: opts.timeoutMs ?? this.mediaTimeout() }),
+    get: (id: string): Promise<Job> => this.json("GET", `/v1/jobs/${encodeURIComponent(id)}`, { auth: true }),
+    list: async (): Promise<Job[]> => (await this.json<{ jobs: Job[] }>("GET", "/v1/jobs", { auth: true })).jobs,
+    /** Poll until the job is done or failed. Resolves with the final job; does not throw on "failed". */
+    wait: async (id: string, w: WaitOptions = {}): Promise<Job> => {
+      const end = Date.now() + (w.timeoutMs ?? 30 * 60_000);
+      for (;;) {
+        const job = await this.jobs.get(id);
+        if (job.status === "done" || job.status === "failed") return job;
+        if (Date.now() >= end) throw new SigilError(408, `job ${id} still ${job.status} after waiting`);
+        await new Promise((r) => setTimeout(r, w.intervalMs ?? 2000));
+      }
+    },
+    /** Download a finished job's marked file (409 while pending, 422 if it failed). */
+    result: (id: string, timeoutMs?: number): Promise<MarkFileResult> =>
+      this.fetchFile("GET", `/v1/jobs/${encodeURIComponent(id)}/result`, undefined, timeoutMs ?? this.mediaTimeout()),
+  };
+
   constructor(opts: SigilOptions = {}) {
     this.apiKey = opts.apiKey || undefined;
     this.baseUrl = (opts.baseUrl || DEFAULT_URL).replace(/\/+$/, "");
@@ -255,23 +310,12 @@ export class Sigil {
 
   /** Watermark frames + soundtrack, re-encode to H.264 MP4, C2PA-sign. Needs an API key. */
   markVideo(file: FileInput, opts: MarkVideoOptions): Promise<MarkFileResult> {
-    const fd = this.markForm(file, opts, opts.filename ?? "video");
-    if (opts.deepfake) fd.append("deepfake", "true");
-    if (opts.monthlyUsers) fd.append("monthly_users", String(opts.monthlyUsers));
-    if (opts.visibleLabel !== undefined && opts.visibleLabel !== "auto")
-      fd.append("visible_label", String(opts.visibleLabel));
-    if (opts.labelLang) fd.append("label_lang", opts.labelLang);
-    if (opts.composite) fd.append("composite", "true");
-    return this.markFile("/v1/mark/video", fd, opts.timeoutMs ?? this.mediaTimeout());
+    return this.markFile("/v1/mark/video", this.videoForm(file, opts), opts.timeoutMs ?? this.mediaTimeout());
   }
 
   /** Watermark audio (WAV/FLAC/MP3/M4A out) and C2PA-sign it. Needs an API key. */
   markAudio(file: FileInput, opts: MarkAudioOptions): Promise<MarkFileResult> {
-    const fd = this.markForm(file, opts, opts.filename ?? "audio");
-    if (opts.deepfake) fd.append("deepfake", "true");
-    if (opts.monthlyUsers) fd.append("monthly_users", String(opts.monthlyUsers));
-    if (opts.outputFormat) fd.append("output_format", opts.outputFormat);
-    return this.markFile("/v1/mark/audio", fd, opts.timeoutMs ?? this.mediaTimeout());
+    return this.markFile("/v1/mark/audio", this.audioForm(file, opts), opts.timeoutMs ?? this.mediaTimeout());
   }
 
   /** Log a text fingerprint and optionally append a disclosure. Needs an API key. */
@@ -341,8 +385,31 @@ export class Sigil {
     return fd;
   }
 
-  private async markFile(path: string, fd: FormData, timeoutMs?: number): Promise<MarkFileResult> {
-    const res = await this.request("POST", path, { body: fd, auth: true, timeoutMs });
+  private videoForm(file: FileInput, opts: MarkVideoOptions): FormData {
+    const fd = this.markForm(file, opts, opts.filename ?? "video");
+    if (opts.deepfake) fd.append("deepfake", "true");
+    if (opts.monthlyUsers) fd.append("monthly_users", String(opts.monthlyUsers));
+    if (opts.visibleLabel !== undefined && opts.visibleLabel !== "auto")
+      fd.append("visible_label", String(opts.visibleLabel));
+    if (opts.labelLang) fd.append("label_lang", opts.labelLang);
+    if (opts.composite) fd.append("composite", "true");
+    return fd;
+  }
+
+  private audioForm(file: FileInput, opts: MarkAudioOptions): FormData {
+    const fd = this.markForm(file, opts, opts.filename ?? "audio");
+    if (opts.deepfake) fd.append("deepfake", "true");
+    if (opts.monthlyUsers) fd.append("monthly_users", String(opts.monthlyUsers));
+    if (opts.outputFormat) fd.append("output_format", opts.outputFormat);
+    return fd;
+  }
+
+  private markFile(path: string, fd: FormData, timeoutMs?: number): Promise<MarkFileResult> {
+    return this.fetchFile("POST", path, fd, timeoutMs);
+  }
+
+  private async fetchFile(method: string, path: string, fd?: FormData, timeoutMs?: number): Promise<MarkFileResult> {
+    const res = await this.request(method, path, { body: fd, auth: true, timeoutMs });
     const rh = res.headers.get("x-sigil-receipt");
     if (!rh) throw new SigilError(res.status, "response is missing X-Sigil-Receipt");
     const receipt = decodeReceipt(rh);

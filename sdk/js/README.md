@@ -33,6 +33,8 @@ Keep the API key on the server. Only `verify`, `rules` and `record` are safe to 
 | `markImage(file, { provider, system, jurisdictions?, deepfake?, visibleLabel?, labelLang?, outputFormat?, composite? })` → `{ data, contentType, contentId, receipt }` | `POST /v1/mark/image` | yes |
 | `markVideo(file, { provider, system, jurisdictions?, deepfake?, visibleLabel?, labelLang?, composite? })` → `{ data, contentType, contentId, receipt }` (always `video/mp4`) | `POST /v1/mark/video` | yes |
 | `markAudio(file, { provider, system, jurisdictions?, deepfake?, outputFormat? })` → `{ data, contentType, contentId, receipt }` (`outputFormat`: `WAV`, `FLAC`, `MP3`, `M4A`; default keeps the input format, else WAV) | `POST /v1/mark/audio` | yes |
+| `jobs.submitVideo(file, opts)`, `jobs.submitAudio(file, opts)` → `Job` (same options as `markVideo` / `markAudio`) | `POST /v1/jobs/mark/video`, `/audio` | yes |
+| `jobs.get(id)`, `jobs.list()`, `jobs.wait(id, { intervalMs?, timeoutMs? })` → `Job`; `jobs.result(id)` → `{ data, contentType, contentId, receipt }` | `GET /v1/jobs/{id}`, `/v1/jobs`, `/v1/jobs/{id}/result` | yes |
 | `markText(text, { provider, system, disclose?, labelLang? })` → `{ text, receipt }` | `POST /v1/mark/text` | yes |
 | `verify(fileOrText, { jurisdictions?, deepfake?, monthlyUsers? })` → report | `POST /v1/verify` | optional (higher rate limit) |
 | `rules({ modality?, jurisdictions?, deepfake?, monthlyUsers? })` | `GET /v1/rules` | no |
@@ -48,6 +50,18 @@ Every non-2xx response throws `SigilError` with `status`, `detail` and, on 429, 
 `markVideo` and `markAudio` wait at least 5 minutes (`MEDIA_TIMEOUT_MS`) because the server re-encodes the whole
 file, and every mark call takes its own `timeoutMs` to override that. Uploads are capped at 25 MB / 10 minutes
 by the server.
+
+Long clips, or functions with short execution limits (Edge, serverless): use background jobs. Uploads go up to
+200 MB (server setting `SIGIL_JOB_MAX_MB`; still 10 minutes of media), the submit call returns at once, and you
+poll or come back later. Results are kept for 24 hours after the job finishes.
+
+```ts
+const job = await sigil.jobs.submitVideo(bigMp4, { provider: "Acme AI", system: "acme-video" });
+// store job.id; later (or in a background worker):
+const done = await sigil.jobs.wait(job.id);              // polls every 2 s, gives up after 30 min
+if (done.status === "failed") throw new Error(done.error!);
+const { data, receipt } = await sigil.jobs.result(job.id);
+```
 
 Audio deepfakes: Sigil watermarks and signs the file but does not add an audible disclosure. When a rule needs
 one, `receipt.still_required` says so; play or prepend your own spoken notice. `verify` on a video reports

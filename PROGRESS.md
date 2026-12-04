@@ -65,6 +65,21 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
   deepfake voice and an MP4 against a live server, metering, 401/422) driven by
   `tests/test_js_sdk.py::test_js_sdk_media_end_to_end` (skipped without ffmpeg). SDK README + main README updated.
   Also investigated audio speed-change tolerance (not shipped, see Next #4). 91 passing tests
+- **2026-12-04**: background jobs for big video/audio clips (Next #4 slice). `sigil/jobs.py`: SQLite-backed job
+  table (own connection, same DB) + in-process thread pool (`SIGIL_JOB_WORKERS`, default 1). `POST
+  /v1/jobs/mark/video|audio` (same fields as the sync routes) streams the upload to `<data>/jobs/<id>/in` (up to
+  `SIGIL_JOB_MAX_MB`, default 200; sync routes stay at 25 MB) and returns `202` + `Location`; `GET /v1/jobs/{id}`
+  (status, receipt when done, error when failed), `GET /v1/jobs/{id}/result` (file + receipt headers; 409 pending,
+  422 failed), `GET /v1/jobs`. Org-scoped (other orgs get 404). Bad input fails the job, not the request. Metered
+  as `mark.video` / `mark.audio` on success only; `job.submit` / `job.done` / `job.failed` audit events. Restart
+  re-queues interrupted jobs (max 2 runs). Finished jobs and files deleted after `SIGIL_JOB_TTL_HOURS` (24).
+  JS SDK: `sigil.jobs.submitVideo/submitAudio/get/list/wait/result`, `Job` type. 9 new tests in
+  `tests/test_jobs.py`, 2 SDK unit tests, job round trip added to `test/e2e_media.mjs`. README + SDK README +
+  Honest limits updated (single-instance, in-memory marking, no webhooks). Note: `test_video_audio.py::
+  test_audio_mark_survives_when_frames_do_not` failed once in 3 full runs this session (passed 6/6 alone and in
+  the next 2 full runs). It uses a random content id on a 12 s clip after CRF 32 + 0.5x + AAC 96k, so the audio
+  mark likely isn't 100% on that attack; worth measuring over many ids. Left as is.
+  No TTS engine in the build box, so the audible-disclosure slice was skipped this run. 100 passing tests
 
 ## Next (in priority order)
 1. Hosted public detector (free tier on Fly.io, Render or Hugging Face Spaces) so `/verify` has a public URL
@@ -81,7 +96,8 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
    scale error for a coarse search, then the fine fold; or accept pitch-preserving tempo changes are out of scope);
    stronger video mark for re-encodes (embed at lower spatial frequency or spread the payload over several
    frames and soft-combine, which needs a per-frame-consistent scheme because QIM soft values don't average);
-   background jobs for clips over 25 MB
+   background-job follow-ups: completion webhooks (needs SSRF-safe outbound HTTP), streaming the job file
+   through marking instead of loading it into memory, a shared queue/store for multi-instance hosting
 5. Billing (Stripe metered, reads the `usage` table); needs Maddy's Stripe account
 6. Follow-ups to keys/metering: shared rate-limit store (Redis) for multi-instance hosting; per-plan quotas
 7. Watermark follow-ups: rotation / aspect-change tolerance (estimate the tile lattice from its autocorrelation

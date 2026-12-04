@@ -169,3 +169,37 @@ test("a per-call timeout aborts the request", async () => {
   await assert.rejects(s.markAudio(new Uint8Array([1]), { provider: "a", system: "b", timeoutMs: 20 }),
     (e) => e.name === "AbortError");
 });
+
+test("jobs: submit sends the mark form, wait polls until done, result decodes the receipt", async () => {
+  const receipt = { content_id: "c0ffee", modality: "video", controls_applied: [], rules: [], still_required: {},
+                    verify_url: "", ruleset: "r" };
+  const states = ["queued", "running", "done"];
+  const f = fakeFetch((url, init) => {
+    if (url.endsWith("/v1/jobs/mark/video")) return json({ id: "job_1", kind: "video", status: "queued" }, 202);
+    if (url.endsWith("/v1/jobs/job_1")) return json({ id: "job_1", status: states.shift(), content_id: "c0ffee" });
+    if (url.endsWith("/v1/jobs/job_1/result")) return new Response(new Uint8Array([7]), { headers: {
+      "content-type": "video/mp4", "x-sigil-content-id": "c0ffee", "x-sigil-receipt": b64(JSON.stringify(receipt)) } });
+    return json({ detail: "nope" }, 404);
+  });
+  const s = new Sigil({ apiKey: "k", baseUrl: "http://api.test", fetch: f });
+  const job = await s.jobs.submitVideo(new Uint8Array([1]), { provider: "A", system: "v", deepfake: true, labelLang: "ko" });
+  assert.equal(job.status, "queued");
+  const body = f.calls[0].init.body;
+  assert.equal(body.get("deepfake"), "true");
+  assert.equal(body.get("label_lang"), "ko");
+  assert.equal(f.calls[0].init.headers.Authorization, "Bearer k");
+  const done = await s.jobs.wait("job_1", { intervalMs: 1 });
+  assert.equal(done.status, "done");
+  assert.equal(f.calls.length, 4);
+  const out = await s.jobs.result("job_1");
+  assert.equal(f.calls[4].init.method, "GET");
+  assert.deepEqual([...out.data], [7]);
+  assert.equal(out.receipt.content_id, "c0ffee");
+  await assert.rejects(s.jobs.get("job_x"), (e) => e instanceof SigilError && e.status === 404);
+});
+
+test("jobs.wait gives up after its timeout", async () => {
+  const f = fakeFetch(() => json({ id: "job_2", status: "running" }));
+  const s = new Sigil({ apiKey: "k", fetch: f });
+  await assert.rejects(s.jobs.wait("job_2", { intervalMs: 1, timeoutMs: 5 }), (e) => e.status === 408);
+});
