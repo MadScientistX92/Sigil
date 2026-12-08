@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from . import policy
 from .accounts import RateLimiter
-from . import audio, video
+from . import audio, speech, video
 from .core import MarkOptions, Sigil
 from .jobs import JobRunner
 
@@ -167,17 +167,34 @@ async def mark_video(file: UploadFile = File(...), provider: str = Form(...), sy
         "X-Sigil-Receipt": base64.b64encode(rj.encode()).decode()})
 
 
+def _audio_opts(provider, system, system_version, org, jurisdictions, deepfake, monthly_users, output_format,
+                audible_disclosure, label_lang, disclosure_text) -> MarkOptions:
+    """Audio mark options. ``audible_disclosure``: auto (rules decide) | true | false: a spoken notice
+    prepended to the clip. Checked up front so a background job can't fail on it later."""
+    want = None if audible_disclosure.lower() == "auto" else audible_disclosure.lower() == "true"
+    try:
+        text = speech.clean_text(disclosure_text)
+    except speech.SpeechError as e:
+        raise HTTPException(422, str(e))
+    if want and not speech.available():
+        raise HTTPException(501, "audible disclosure is not installed on this server (needs espeak-ng)")
+    return MarkOptions(provider=provider, system=system, system_version=system_version, org=org,
+                       jurisdictions=_juris(jurisdictions), deepfake=deepfake, monthly_users=monthly_users,
+                       output_format=output_format or None, visible_label=want, label_lang=label_lang,
+                       disclosure_text=text)
+
+
 @app.post("/v1/mark/audio")
 async def mark_audio(file: UploadFile = File(...), provider: str = Form(...), system: str = Form(...),
                      system_version: str = Form(""), jurisdictions: str = Form("eu,ca,in,kr"),
                      deepfake: bool = Form(False), monthly_users: int = Form(0),
-                     output_format: str = Form(""), org: str = Depends(org_for)):
+                     output_format: str = Form(""), audible_disclosure: str = Form("auto"),
+                     label_lang: str = Form("en"), disclosure_text: str = Form(""), org: str = Depends(org_for)):
     if not audio.available():
         raise HTTPException(501, "audio support is not installed on this server (needs ffmpeg)")
+    opts = _audio_opts(provider, system, system_version, org, jurisdictions, deepfake, monthly_users,
+                       output_format, audible_disclosure, label_lang, disclosure_text)
     data = await _read(file)
-    opts = MarkOptions(provider=provider, system=system, system_version=system_version, org=org,
-                       jurisdictions=_juris(jurisdictions), deepfake=deepfake, monthly_users=monthly_users,
-                       output_format=output_format or None)
     try:
         out, receipt = sigil.mark_audio(data, opts)
     except ValueError as e:
@@ -230,12 +247,13 @@ async def job_mark_video(file: UploadFile = File(...), provider: str = Form(...)
 async def job_mark_audio(file: UploadFile = File(...), provider: str = Form(...), system: str = Form(...),
                          system_version: str = Form(""), jurisdictions: str = Form("eu,ca,in,kr"),
                          deepfake: bool = Form(False), monthly_users: int = Form(0),
-                         output_format: str = Form(""), org: str = Depends(org_for)):
+                         output_format: str = Form(""), audible_disclosure: str = Form("auto"),
+                         label_lang: str = Form("en"), disclosure_text: str = Form(""),
+                         org: str = Depends(org_for)):
     if not audio.available():
         raise HTTPException(501, "audio support is not installed on this server (needs ffmpeg)")
-    opts = MarkOptions(provider=provider, system=system, system_version=system_version, org=org,
-                       jurisdictions=_juris(jurisdictions), deepfake=deepfake, monthly_users=monthly_users,
-                       output_format=output_format or None)
+    opts = _audio_opts(provider, system, system_version, org, jurisdictions, deepfake, monthly_users,
+                       output_format, audible_disclosure, label_lang, disclosure_text)
     return await _submit_job("audio", file, opts)
 
 

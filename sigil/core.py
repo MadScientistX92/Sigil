@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from . import audio, policy, provenance, video, watermark
+from . import audio, policy, provenance, speech, video, watermark
 from .policy import C2PA, DETECTOR, IDENTIFIER, NOTICE, TEXT_MARK, VISIBLE, WATERMARK
 from .accounts import Accounts
 from .registry import Registry, text_fingerprint
@@ -33,7 +33,8 @@ APP_LEVEL = {
 }
 
 AUDIO_DISCLOSURE = ("Audio has no visible label: play an audible disclosure at the start (e.g. a short spoken "
-                    "\"this voice is AI-generated\") or show a label in your player UI. Sigil does not add one yet.")
+                    "\"this voice is AI-generated\") or show a label in your player UI. Sigil prepends a spoken "
+                    "notice when audible_disclosure is on (needs espeak-ng on the server).")
 
 
 def _font(size: int, text: str):
@@ -81,6 +82,7 @@ class MarkOptions:
     label_lang: str = "en"
     output_format: str | None = None    # PNG | JPEG | WEBP; default keeps input format
     composite: bool = False             # AI edit of a real photo vs fully generated
+    disclosure_text: str | None = None  # audio: custom spoken notice (default: built-in text in label_lang)
 
 
 @dataclass
@@ -185,6 +187,16 @@ class Sigil:
         """Spread-spectrum watermark in the audio, encoded as WAV/FLAC/MP3/M4A, plus a signed C2PA manifest.
         Keeps the input format when it is one of those (or ``opts.output_format``), otherwise WAV."""
         ctx = policy.Context("audio", tuple(opts.jurisdictions), opts.deepfake, opts.monthly_users)
+        # visible_label means "human-perceptible label": for audio, a spoken notice at the start.
+        want = opts.visible_label if opts.visible_label is not None else VISIBLE in policy.required_controls(ctx)
+        prefix = None
+        if want:
+            text = speech.clean_text(opts.disclosure_text)
+            if speech.available():
+                def prefix(pcm, sr):
+                    return speech.notice_pcm(pcm, sr, opts.label_lang, text)
+            elif opts.visible_label:          # explicitly asked for, can't deliver: fail loudly
+                raise speech.SpeechError("audible disclosure needs espeak-ng on the server (apt install espeak-ng)")
         fmt = (opts.output_format or audio.sniff(data) or "WAV").upper()
         fmt = {"AAC": "M4A", "MPEG": "MP3"}.get(fmt, fmt)
         fmt = fmt if fmt in audio.FORMATS else "WAV"
@@ -192,9 +204,9 @@ class Sigil:
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "in", Path(tmp) / f"out.{fmt.lower()}"
             src.write_bytes(data)
-            audio.embed_file(src, dst, cid, PUBLIC_KEY, fmt)
+            audio.embed_file(src, dst, cid, PUBLIC_KEY, fmt, prefix)
             encoded = dst.read_bytes()
-        applied = [WATERMARK, IDENTIFIER]
+        applied = ([VISIBLE] if prefix else []) + [WATERMARK, IDENTIFIER]
         out, cid_hex = self._sign_and_record(encoded, "AUDIO_" + fmt, "audio", cid, audio.SCHEME, opts, applied)
         r = self._receipt(cid_hex, "audio", ctx, applied)
         if VISIBLE in r.still_required:

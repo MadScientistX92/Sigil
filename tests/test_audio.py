@@ -153,7 +153,9 @@ def test_mark_audio_roundtrip(marked, tmp_path, fmt):
     d, out = marked
     sg = Sigil(tmp_path / "data")
     src = (d / "speech_src.wav").read_bytes()
-    data, receipt = sg.mark_audio(src, MarkOptions(**OPTS, output_format=fmt, deepfake=True))
+    # visible_label=False: no spoken notice, so the receipt must still flag the missing disclosure
+    # (the notice itself is covered in tests/test_speech.py)
+    data, receipt = sg.mark_audio(src, MarkOptions(**OPTS, output_format=fmt, deepfake=True, visible_label=False))
     assert audio.sniff(data) == fmt and receipt.modality == "audio"
     assert set(receipt.controls_applied) >= {policy.WATERMARK, policy.IDENTIFIER, policy.C2PA}
     assert receipt.still_required[policy.VISIBLE] == AUDIO_DISCLOSURE

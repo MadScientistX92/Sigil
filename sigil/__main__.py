@@ -4,6 +4,7 @@
   python -m sigil mark in.png out.png --provider "Acme AI" --system acme-img --version 2.1
   python -m sigil mark clip.mov clip.mp4 --provider "Acme AI" --system acme-vid   # video: always H.264 MP4
   python -m sigil mark voice.mp3 voice-marked.mp3 --provider "Acme AI" --system acme-tts   # audio: WAV/FLAC/MP3/M4A
+  python -m sigil mark voice.wav out.wav --provider "Acme AI" --system acme-tts --deepfake --lang de  # + spoken notice
   python -m sigil rules --modality text
   python -m sigil keys create --org acme --name prod      # prints the key once
   python -m sigil keys list [--org acme] | keys revoke key_ab12cd34ef56 | keys usage --org acme
@@ -43,7 +44,10 @@ def main(argv=None):
             s.add_argument("--provider", required=True)
             s.add_argument("--system", required=True)
             s.add_argument("--version", default="")
-            s.add_argument("--label", choices=["auto", "on", "off"], default="auto")
+            s.add_argument("--label", choices=["auto", "on", "off"], default="auto",
+                           help="visible label (images/video) or spoken notice (audio)")
+            s.add_argument("--lang", default="en", help="label / spoken notice language")
+            s.add_argument("--disclosure-text", default=None, help="audio: custom spoken notice")
         if name == "rules":
             s.add_argument("--modality", default="image", choices=policy.MODALITIES)
     k = sub.add_parser("keys")
@@ -70,6 +74,7 @@ def main(argv=None):
                            jurisdictions=tuple(a.jurisdictions.split(",")), deepfake=a.deepfake,
                            monthly_users=a.monthly_users,
                            visible_label=None if a.label == "auto" else a.label == "on",
+                           label_lang=a.lang, disclosure_text=a.disclosure_text,
                            output_format=Path(a.dst).suffix.lstrip(".").upper() or None)
         src = Path(a.src).read_bytes()
         if audio.sniff(src):

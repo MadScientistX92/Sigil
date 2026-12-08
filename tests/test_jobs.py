@@ -51,7 +51,12 @@ def test_audio_job_roundtrip(client, tmp_path):
     done = _poll(c, job["id"])
     assert done["status"] == "done", done
     assert done["receipt"]["content_id"] == done["content_id"]
-    assert "visible_label" in done["receipt"]["still_required"]          # audio deepfake note carried over
+    # deepfake flag carried through the job: spoken notice added (or flagged as missing without espeak-ng)
+    from sigil import speech
+    if speech.available():
+        assert "visible_label" in done["receipt"]["controls_applied"]
+    else:
+        assert "visible_label" in done["receipt"]["still_required"]
     res = c.get(f"/v1/jobs/{job['id']}/result", headers=AUTH)
     assert res.status_code == 200 and res.headers["content-type"] == "audio/flac"
     assert json.loads(base64.b64decode(res.headers["X-Sigil-Receipt"]))["content_id"] == done["content_id"]

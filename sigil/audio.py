@@ -235,13 +235,22 @@ def _decode(path: Path, sr: int | None = None, channels: int | None = None) -> n
     return a.reshape(-1, channels) if channels else a
 
 
-def embed_file(src: Path, dst: Path, cid: int, key: bytes, fmt: str) -> dict:
-    """Watermark ``src`` (any format ffmpeg reads) into ``dst`` as ``fmt`` (WAV/FLAC/MP3/M4A)."""
+def embed_file(src: Path, dst: Path, cid: int, key: bytes, fmt: str, prefix=None) -> dict:
+    """Watermark ``src`` (any format ffmpeg reads) into ``dst`` as ``fmt`` (WAV/FLAC/MP3/M4A).
+    ``prefix(pcm, sr) -> pcm`` (optional) returns audio to put before the clip, e.g. a spoken notice;
+    the watermark is embedded after it is prepended, so it covers the whole output."""
     info = probe(src)
     if info["duration"] > MAX_SECONDS:
         raise AudioError(f"audio too long ({info['duration']:.0f}s; max {MAX_SECONDS}s)")
     sr, ch = info["sample_rate"], min(info["channels"], 2)
-    pcm = embed_pcm(_decode(src, sr, ch), sr, cid, key)
+    pcm = _decode(src, sr, ch).astype(np.float64)
+    prefix_seconds = 0.0
+    if prefix is not None:
+        head = prefix(pcm, sr)
+        prefix_seconds = len(head) / sr
+        pcm = np.concatenate([head, pcm])
+    pcm = embed_pcm(pcm, sr, cid, key)
+    info["prefix_seconds"] = round(prefix_seconds, 3)
     muxer, codec = FORMATS[fmt]
     r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "f32le", "-ar", str(sr), "-ac", str(ch),
                         "-i", "-", *codec, "-f", muxer, str(dst)],

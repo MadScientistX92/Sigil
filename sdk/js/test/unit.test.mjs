@@ -134,8 +134,24 @@ test("markAudio posts output_format and leaves image-only fields out", async () 
   const fd = init.body;
   assert.equal(fd.get("output_format"), "MP3");
   assert.equal(fd.get("jurisdictions"), "eu,ca,in,kr");
-  for (const k of ["visible_label", "label_lang", "composite", "deepfake", "system_version"]) assert.equal(fd.get(k), null);
+  for (const k of ["visible_label", "label_lang", "composite", "deepfake", "system_version",
+    "audible_disclosure", "disclosure_text"]) assert.equal(fd.get(k), null);
   assert.equal(fd.get("file").name, "audio");
+});
+
+test("markAudio sends the audible disclosure fields", async () => {
+  const f = fakeFetch(markResponse("audio/wav", "a2"));
+  const s = new Sigil({ apiKey: "k", fetch: f });
+  await s.markAudio(new Uint8Array([1]), { provider: "a", system: "b", audibleDisclosure: true, labelLang: "de",
+    disclosureText: "Synthetic voice." });
+  await s.markAudio(new Uint8Array([1]), { provider: "a", system: "b", deepfake: true, audibleDisclosure: false });
+  await s.markAudio(new Uint8Array([1]), { provider: "a", system: "b", audibleDisclosure: "auto" });
+  const [a, b, c] = f.calls.map((x) => x.init.body);
+  assert.equal(a.get("audible_disclosure"), "true");
+  assert.equal(a.get("label_lang"), "de");
+  assert.equal(a.get("disclosure_text"), "Synthetic voice.");
+  assert.equal(b.get("audible_disclosure"), "false");
+  assert.equal(c.get("audible_disclosure"), null);
 });
 
 test("media marking needs a key and gets the longer default timeout", async () => {

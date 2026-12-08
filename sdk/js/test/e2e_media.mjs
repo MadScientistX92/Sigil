@@ -9,11 +9,11 @@ const sigil = new Sigil({ baseUrl, apiKey });
 const pub = new Sigil({ baseUrl });
 
 const voice = await sigil.markAudio(readFileSync(wavPath), { provider: "Acme AI", system: "acme-tts",
-  jurisdictions: ["eu", "kr"], deepfake: true, outputFormat: "FLAC", filename: "voice.wav" });
+  jurisdictions: ["eu", "kr"], deepfake: true, outputFormat: "FLAC", filename: "voice.wav", audibleDisclosure: false });
 assert.equal(voice.contentType, "audio/flac");
 assert.equal(voice.contentId, voice.receipt.content_id);
 assert.equal(voice.receipt.modality, "audio");
-assert.ok(Object.keys(voice.receipt.still_required).length > 0, "deepfake audio should still need a disclosure");
+assert.ok(voice.receipt.still_required.visible_label, "deepfake audio without the spoken notice still needs a disclosure");
 const va = await pub.verify(new Blob([voice.data], { type: voice.contentType }), { filename: "voice.flac" });
 assert.equal(va.ai_generated, true);
 assert.equal(va.watermark.content_id, voice.contentId);
