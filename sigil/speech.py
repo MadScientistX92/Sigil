@@ -96,23 +96,117 @@ def _active_rms(x: np.ndarray, sr: int) -> float:
     return float(np.sqrt(np.mean(loud ** 2))) if len(loud) else 0.0
 
 
-def notice_pcm(host: np.ndarray, sr: int, lang: str = "en", text: str | None = None) -> np.ndarray:
-    """The spoken notice for ``host`` (samples, channels): resampled to ``sr``, level-matched to the host,
-    on every channel, with a short lead-in and a gap after. Prepend it to the host."""
-    from .audio import _resample   # local import: audio imports nothing from here
+def _as_2d(host: np.ndarray) -> np.ndarray:
     host = np.asarray(host, np.float64)
-    if host.ndim == 1:
-        host = host[:, None]
+    return host[:, None] if host.ndim == 1 else host
+
+
+def _spoken(host: np.ndarray, sr: int, lang: str, text: str | None) -> np.ndarray:
+    """The notice speech alone (mono, at ``sr``), level-matched to ``host`` and faded in/out."""
+    from .audio import _resample   # local import: audio imports nothing from here
     speech, ssr = synthesize(notice_text(lang, text), lang)
     speech = _resample(speech, ssr, sr)
     target = max(_active_rms(host.mean(axis=1), sr), MIN_RMS)
     cur = _active_rms(speech, sr) or 1.0
     gain = min(target / cur, PEAK / (np.abs(speech).max() + 1e-12))
     speech = speech * gain
-    fade = min(len(speech) // 4, int(sr * 0.01))
-    if fade:
-        ramp = np.linspace(0.0, 1.0, fade)
-        speech[:fade] *= ramp
-        speech[-fade:] *= ramp[::-1]
+    _fade(speech, min(len(speech) // 4, int(sr * 0.01)))
+    return speech
+
+
+def _fade(x: np.ndarray, n: int, fade_in: bool = True, fade_out: bool = True) -> None:
+    if n <= 0:
+        return
+    ramp = np.linspace(0.0, 1.0, n)
+    if x.ndim > 1:
+        ramp = ramp[:, None]
+    if fade_in:
+        x[:n] *= ramp
+    if fade_out:
+        x[-n:] *= ramp[::-1]
+
+
+def notice_pcm(host: np.ndarray, sr: int, lang: str = "en", text: str | None = None) -> np.ndarray:
+    """The spoken notice for ``host`` (samples, channels): resampled to ``sr``, level-matched to the host,
+    on every channel, with a short lead-in and a gap after. Prepend it to the host."""
+    host = _as_2d(host)
+    speech = _spoken(host, sr, lang, text)
     out = np.concatenate([np.zeros(int(sr * LEAD_SECONDS)), speech, np.zeros(int(sr * GAP_SECONDS))])
     return np.repeat(out[:, None], host.shape[1], axis=1)
+
+
+# ---------- repeated notices for long-form audio ----------
+MIN_REPEAT = 30.0       # seconds; shortest allowed repeat interval
+TAIL_SECONDS = 10.0     # no repeat this close to the end of the clip
+SEARCH_SECONDS = 5.0    # look this far either side of each repeat point for a pause
+
+
+def check_repeat(every: float | None) -> float | None:
+    """Validate a repeat interval in seconds. None/0 = notice at the start only."""
+    if not every:
+        return None
+    every = float(every)
+    if not np.isfinite(every) or every < MIN_REPEAT:
+        raise SpeechError(f"disclosure repeat interval must be at least {MIN_REPEAT:.0f} seconds")
+    return every
+
+
+def _pause_near(mono: np.ndarray, sr: int, t: float, window: float) -> int:
+    """Sample index of the quietest 20 ms frame within ``t`` +/- ``window`` seconds (a pause between
+    words or phrases, so the repeat doesn't cut into speech)."""
+    n = max(1, int(sr * 0.02))
+    lo = max(0, int((t - window) * sr))
+    hi = min(len(mono), int((t + window) * sr))
+    seg = mono[lo: lo + (hi - lo) // n * n]
+    if len(seg) < n:
+        return min(max(int(t * sr), 0), len(mono))
+    rms = np.sqrt(np.mean(seg.reshape(-1, n) ** 2, axis=1))
+    # prefer the frame closest to t among (near-)equally quiet ones
+    centers = lo + np.arange(len(rms)) * n + n // 2
+    score = rms + 1e-9 * np.abs(centers - t * sr) / sr
+    return int(centers[int(np.argmin(score))])
+
+
+def with_notices(host: np.ndarray, sr: int, lang: str = "en", text: str | None = None,
+                 repeat_every: float | None = None) -> tuple[np.ndarray, dict]:
+    """``host`` with the spoken notice at the start and, when ``repeat_every`` is set, again roughly
+    every ``repeat_every`` seconds of the original clip (inserted at the nearest pause, never in the
+    last ``TAIL_SECONDS``). Returns (pcm, info). ``info["notices"]`` lists each insertion: ``at`` (time
+    in the original clip), ``start`` (time in the output where the inserted audio begins) and
+    ``duration`` (seconds added). An original time ``t`` maps to ``t + sum(duration for at <= t)``."""
+    host = _as_2d(host)
+    every = check_repeat(repeat_every)
+    speech = _spoken(host, sr, lang, text)
+    ch = host.shape[1]
+    head = np.repeat(np.concatenate([np.zeros(int(sr * LEAD_SECONDS)), speech,
+                                     np.zeros(int(sr * GAP_SECONDS))])[:, None], ch, axis=1)
+    gap = np.zeros((int(sr * GAP_SECONDS), ch))
+    mid = np.concatenate([gap, np.repeat(speech[:, None], ch, axis=1), gap])
+    cuts = []
+    if every:
+        dur = len(host) / sr
+        t = every
+        while t < dur - TAIL_SECONDS:
+            i = _pause_near(host.mean(axis=1), sr, t, min(SEARCH_SECONDS, every / 4))
+            if (not cuts or i > cuts[-1]) and i < len(host):
+                cuts.append(i)
+            t += every
+    parts, notices, prev, added = [head], [], 0, len(head)
+    notices.append({"at": 0.0, "start": 0.0, "duration": round(len(head) / sr, 3)})
+    fade = int(sr * 0.01)
+    for i in cuts:
+        piece = host[prev:i].copy()
+        _fade(piece, min(fade, len(piece) // 4), fade_in=prev > 0, fade_out=True)
+        parts += [piece, mid]
+        notices.append({"at": round(i / sr, 3), "start": round((i + added) / sr, 3),
+                        "duration": round(len(mid) / sr, 3)})
+        added += len(mid)
+        prev = i
+    tail = host[prev:].copy()
+    if prev:
+        _fade(tail, min(fade, len(tail) // 4), fade_in=True, fade_out=False)
+    parts.append(tail)
+    info = {"lang": lang if lang in VOICES else "en", "text": notice_text(lang, text),
+            "speech_seconds": round(len(speech) / sr, 3), "added_seconds": round(added / sr, 3),
+            "notices": notices}
+    return np.concatenate(parts), info

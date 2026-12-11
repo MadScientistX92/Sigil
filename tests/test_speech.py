@@ -170,3 +170,105 @@ def test_api_disclosure_validation(client, src, monkeypatch):
         r = c.post(path, headers=AUTH, files={"file": ("v.wav", data, "audio/wav")},
                    data=FORM | {"audible_disclosure": "true"})
         assert r.status_code == 501 and "espeak-ng" in r.text
+
+
+# ---------- repeated notices for long-form audio + timeline info in the receipt ----------
+def _phrases(sec, sr=16000, on=2.3, off=0.6):
+    """Tone 'phrases' separated by silent pauses; returns (mono host, boolean 'silent' mask)."""
+    t = np.arange(int(sec * sr)) / sr
+    silent = (t % (on + off)) >= on
+    x = 0.2 * np.sin(2 * np.pi * 330 * t) * ~silent
+    return x, silent
+
+
+def test_check_repeat():
+    assert speech.check_repeat(None) is None and speech.check_repeat(0) is None
+    assert speech.check_repeat(30) == 30.0 and speech.check_repeat("45") == 45.0
+    for bad in (10, 29.9, -60, float("nan"), float("inf")):
+        with pytest.raises(speech.SpeechError):
+            speech.check_repeat(bad)
+
+
+@needs_tts
+def test_with_notices_start_only_matches_notice_pcm():
+    host = np.stack([_phrases(20, SR)[0]] * 2, 1)
+    out, info = speech.with_notices(host, SR, "en")
+    head = speech.notice_pcm(host, SR, "en")
+    assert len(info["notices"]) == 1 and info["notices"][0]["at"] == 0.0
+    assert info["added_seconds"] == round(len(head) / SR, 3) and info["lang"] == "en"
+    assert info["text"] == speech.NOTICES["en"] and 1.0 < info["speech_seconds"] < info["added_seconds"]
+    assert np.allclose(out[: len(head)], head) and np.allclose(out[len(head):], host)
+
+
+@needs_tts
+def test_with_notices_repeats_at_pauses_and_maps_the_timeline():
+    sr = 16000
+    host, silent = _phrases(100, sr)
+    out, info = speech.with_notices(host, sr, "en", repeat_every=30)
+    ats = [n["at"] for n in info["notices"]]
+    assert ats[0] == 0.0 and len(ats) == 3                      # start, ~30 s, ~60 s (90 s is in the tail)
+    for want, n in zip((30, 60), info["notices"][1:]):
+        assert abs(n["at"] - want) <= speech.SEARCH_SECONDS
+        assert silent[int(n["at"] * sr)]                          # inserted in a pause, not mid-phrase
+        assert n["duration"] > info["speech_seconds"]
+    assert abs(len(out) / sr - (len(host) / sr + info["added_seconds"])) < 1e-3
+    assert abs(info["added_seconds"] - sum(n["duration"] for n in info["notices"])) < 2e-3
+    # the documented mapping: original t -> t + sum(duration for at <= t), to the receipt's 1 ms rounding
+    for t in (5.0, 45.0, 80.0):
+        shift = sum(n["duration"] for n in info["notices"] if n["at"] <= t)
+        i, j = int(t * sr), int((t + shift) * sr)
+        tol = int(0.001 * sr) * len(info["notices"])
+        best = max(np.corrcoef(host[i:i + sr], out[j + k:j + k + sr, 0])[0, 1] for k in range(-tol, tol + 1))
+        assert best > 0.99
+    # each inserted notice is speech, starting at its "start" after the gap
+    for n in info["notices"][1:]:
+        s = int((n["start"] + speech.GAP_SECONDS) * sr)
+        assert _rms(out[s:s + int(info["speech_seconds"] * sr), 0]) > 0.02
+
+
+@needs_tts
+def test_mark_audio_repeat_receipt_and_watermark(tmp_path):
+    pcm = _music(sec=75.0, sr=SR)
+    data = _write(tmp_path / "long.wav", pcm, SR).read_bytes()
+    sg = Sigil(tmp_path / "data")
+    out, receipt = sg.mark_audio(data, MarkOptions(**OPTS, jurisdictions=("eu",), deepfake=True,
+                                                   disclosure_repeat=30))
+    d = receipt.to_dict()["audible_disclosure"]
+    assert [round(n["at"] / 30) for n in d["notices"]] == [0, 1, 2]
+    marked, dur = _decode(out, tmp_path, "long_out.wav")
+    assert abs(dur - (75.0 + d["added_seconds"])) < 0.1
+    rep = sg.verify_audio(out, policy.Context("audio", ("eu",), deepfake=True))
+    assert rep["watermark"]["content_id"] == receipt.content_id
+    # an excerpt between two repeats still carries the mark
+    a = d["notices"][1]
+    cut = _ffmpeg(tmp_path / "long_out.wav", tmp_path / "excerpt.wav",
+                  "-ss", f"{a['start'] + a['duration'] + 1:.3f}", "-t", "20")
+    wm = audio.detect_file(cut, PUBLIC_KEY)
+    assert wm["found"] and wm["content_id"] == receipt.content_id
+    # no notice -> no audible_disclosure key; images never get one
+    _, r2 = sg.mark_audio(data, MarkOptions(**OPTS, jurisdictions=("ca",), disclosure_repeat=30))
+    assert "audible_disclosure" not in r2.to_dict()
+    with pytest.raises(ValueError):
+        sg.mark_audio(data, MarkOptions(**OPTS, visible_label=True, disclosure_repeat=5))
+
+
+def test_api_disclosure_repeat_validation(client, src):
+    c, _ = client
+    data, _ = src
+    for path in ("/v1/mark/audio", "/v1/jobs/mark/audio"):
+        for bad in ("5", "soon", "nan"):
+            r = c.post(path, headers=AUTH, files={"file": ("v.wav", data, "audio/wav")},
+                       data=FORM | {"disclosure_repeat": bad})
+            assert r.status_code == 422, (path, bad, r.text)
+
+
+@needs_tts
+def test_api_receipt_has_notice_timeline(client, src):
+    c, _ = client
+    data, pcm = src
+    r = c.post("/v1/mark/audio", headers=AUTH, files={"file": ("v.wav", data, "audio/wav")},
+               data=FORM | {"audible_disclosure": "true", "disclosure_repeat": "30", "jurisdictions": "ca"})
+    assert r.status_code == 200, r.text
+    d = json.loads(base64.b64decode(r.headers["X-Sigil-Receipt"]))["audible_disclosure"]
+    assert len(d["notices"]) == 1 and d["notices"][0]["at"] == 0.0   # 8 s clip: too short to repeat
+    assert 2.0 < d["added_seconds"] < 6.0

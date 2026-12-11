@@ -38,6 +38,24 @@ export interface Receipt {
   still_required: Record<string, string>;
   verify_url: string | null;
   ruleset: string;
+  /** Audio with a spoken notice only: where each notice went, so you can shift subtitles or chapters. */
+  audible_disclosure?: AudibleDisclosure;
+}
+
+/** One inserted notice. `at`: time in your original clip; `start`: where it begins in the marked file;
+ *  `duration`: seconds added there. An original time `t` maps to `t + sum(duration for at <= t)`. */
+export interface DisclosureNotice {
+  at: number;
+  start: number;
+  duration: number;
+}
+
+export interface AudibleDisclosure {
+  lang: string;
+  text: string;
+  speech_seconds: number;
+  added_seconds: number;
+  notices: DisclosureNotice[];
 }
 
 export interface MarkCommon {
@@ -102,6 +120,9 @@ export interface MarkAudioOptions extends MarkCommon {
   labelLang?: string;
   /** Custom notice text (max 200 characters), spoken in `labelLang`'s voice. */
   disclosureText?: string;
+  /** Repeat the notice about every this many seconds of the original clip (min 30), placed at the nearest
+   *  pause. Default: once, at the start. */
+  disclosureRepeat?: number;
   /** Output container. Default: the input's format if it is one of these, otherwise WAV. */
   outputFormat?: AudioFormat;
   filename?: string;
@@ -413,6 +434,7 @@ export class Sigil {
       fd.append("audible_disclosure", String(opts.audibleDisclosure));
     if (opts.labelLang) fd.append("label_lang", opts.labelLang);
     if (opts.disclosureText) fd.append("disclosure_text", opts.disclosureText);
+    if (opts.disclosureRepeat) fd.append("disclosure_repeat", String(opts.disclosureRepeat));
     return fd;
   }
 

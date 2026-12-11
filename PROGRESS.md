@@ -95,6 +95,17 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
   e2e voice call passes `audibleDisclosure: false`. README audio section, API table and Honest limits updated
   (synthetic voice, hi/ko/ja unreviewed, start-only, shifts timeline ~4-4.7 s, can be cut off). 15 new tests in
   `tests/test_speech.py` + 1 SDK unit test. 116 passing tests
+- **2026-12-11**: repeated spoken notices + notice timeline in the receipt (Next #4 slice). `speech.with_notices`
+  puts the notice at the start and, with `disclosure_repeat` (seconds, min 30), again about every N s of the
+  original clip, at the quietest 20 ms frame within +/- min(5 s, N/4) of each mark, never in the last 10 s (0.4 s
+  gap either side, 10 ms fades at the cut). New receipt field `audible_disclosure` (only when a notice was added):
+  `lang`, `text`, `speech_seconds`, `added_seconds`, `notices[{at, start, duration}]`; original time `t` maps to
+  `t + sum(duration for at <= t)` (ms rounding; lossy encoders add their priming delay). `audio.embed_file` takes an
+  `edit(pcm, sr) -> (pcm, meta)` hook (old `prefix` kept). API `disclosure_repeat` on `/v1/mark/audio` and
+  `/v1/jobs/mark/audio` (422 on < 30 / non-numbers, checked before upload), CLI `--disclosure-repeat`, JS SDK
+  `disclosureRepeat` + `AudibleDisclosure` / `DisclosureNotice` types. README audio section, API table, Honest limits
+  and SDK README updated. 6 new tests in `tests/test_speech.py` + SDK unit assertions. Build box note: espeak-ng is not
+  preinstalled; `apt-get update && apt-get install -y espeak-ng` works (else the 13 TTS tests skip). 122 passing tests
 
 ## Next (in priority order)
 1. Hosted public detector (free tier on Fly.io, Render or Hugging Face Spaces) so `/verify` has a public URL
@@ -103,8 +114,7 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
    (`@sigil-ai/sdk` is a placeholder); then drop `"private": true` in `sdk/js/package.json`
 4. Audio/video follow-ups: listening test of the audio mark and a robustness run on real TTS/music clips
    (current numbers are from synthetic signals); spoken-notice follow-ups (native-speaker check of the
-   hi/ko/ja/other espeak voices or a better offline TTS, optional repeat for long-form audio, a receipt field with
-   the notice length so callers can shift subtitles); speed/pitch tolerance
+   hi/ko/ja/other espeak voices or a better offline TTS; repeat + receipt timeline shipped 2026-12-11); speed/pitch tolerance
    (2026-12-01 finding: estimating the speed factor from the whitened signal's autocorrelation at the ~1.5 s mark
    period does NOT work: host self-similarity (repeated notes, pitch) outranks the mark's peak, true lag ranked
    100s-1000s on music, ~30 on speech; a brute-force template search needs ~4e-5 steps, i.e. thousands of

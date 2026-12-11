@@ -83,6 +83,7 @@ class MarkOptions:
     output_format: str | None = None    # PNG | JPEG | WEBP; default keeps input format
     composite: bool = False             # AI edit of a real photo vs fully generated
     disclosure_text: str | None = None  # audio: custom spoken notice (default: built-in text in label_lang)
+    disclosure_repeat: float | None = None  # audio: repeat the notice about every N s (>= 30; None = start only)
 
 
 @dataclass
@@ -94,9 +95,14 @@ class Receipt:
     still_required: dict[str, str] = field(default_factory=dict)
     verify_url: str | None = None
     ruleset: str = policy.RULESET_VERSION
+    # audio with a spoken notice: where each notice went and how much it shifted the timeline
+    audible_disclosure: dict | None = None
 
     def to_dict(self):
-        return self.__dict__.copy()
+        d = self.__dict__.copy()
+        if d.get("audible_disclosure") is None:
+            d.pop("audible_disclosure", None)
+        return d
 
 
 class Sigil:
@@ -189,12 +195,13 @@ class Sigil:
         ctx = policy.Context("audio", tuple(opts.jurisdictions), opts.deepfake, opts.monthly_users)
         # visible_label means "human-perceptible label": for audio, a spoken notice at the start.
         want = opts.visible_label if opts.visible_label is not None else VISIBLE in policy.required_controls(ctx)
-        prefix = None
+        edit = None
         if want:
             text = speech.clean_text(opts.disclosure_text)
+            every = speech.check_repeat(opts.disclosure_repeat)
             if speech.available():
-                def prefix(pcm, sr):
-                    return speech.notice_pcm(pcm, sr, opts.label_lang, text)
+                def edit(pcm, sr):
+                    return speech.with_notices(pcm, sr, opts.label_lang, text, every)
             elif opts.visible_label:          # explicitly asked for, can't deliver: fail loudly
                 raise speech.SpeechError("audible disclosure needs espeak-ng on the server (apt install espeak-ng)")
         fmt = (opts.output_format or audio.sniff(data) or "WAV").upper()
@@ -204,11 +211,12 @@ class Sigil:
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "in", Path(tmp) / f"out.{fmt.lower()}"
             src.write_bytes(data)
-            audio.embed_file(src, dst, cid, PUBLIC_KEY, fmt, prefix)
+            info = audio.embed_file(src, dst, cid, PUBLIC_KEY, fmt, edit=edit)
             encoded = dst.read_bytes()
-        applied = ([VISIBLE] if prefix else []) + [WATERMARK, IDENTIFIER]
+        applied = ([VISIBLE] if edit else []) + [WATERMARK, IDENTIFIER]
         out, cid_hex = self._sign_and_record(encoded, "AUDIO_" + fmt, "audio", cid, audio.SCHEME, opts, applied)
         r = self._receipt(cid_hex, "audio", ctx, applied)
+        r.audible_disclosure = info.get("edit")
         if VISIBLE in r.still_required:
             r.still_required[VISIBLE] = AUDIO_DISCLOSURE
         return out, r

@@ -168,12 +168,18 @@ async def mark_video(file: UploadFile = File(...), provider: str = Form(...), sy
 
 
 def _audio_opts(provider, system, system_version, org, jurisdictions, deepfake, monthly_users, output_format,
-                audible_disclosure, label_lang, disclosure_text) -> MarkOptions:
+                audible_disclosure, label_lang, disclosure_text, disclosure_repeat="") -> MarkOptions:
     """Audio mark options. ``audible_disclosure``: auto (rules decide) | true | false: a spoken notice
-    prepended to the clip. Checked up front so a background job can't fail on it later."""
+    prepended to the clip; ``disclosure_repeat``: repeat it about every N seconds (>= 30). Checked up
+    front so a background job can't fail on it later."""
     want = None if audible_disclosure.lower() == "auto" else audible_disclosure.lower() == "true"
     try:
         text = speech.clean_text(disclosure_text)
+        try:
+            every = float(disclosure_repeat) if str(disclosure_repeat).strip() else None
+        except ValueError:
+            raise speech.SpeechError("disclosure_repeat must be a number of seconds")
+        every = speech.check_repeat(every)
     except speech.SpeechError as e:
         raise HTTPException(422, str(e))
     if want and not speech.available():
@@ -181,7 +187,7 @@ def _audio_opts(provider, system, system_version, org, jurisdictions, deepfake, 
     return MarkOptions(provider=provider, system=system, system_version=system_version, org=org,
                        jurisdictions=_juris(jurisdictions), deepfake=deepfake, monthly_users=monthly_users,
                        output_format=output_format or None, visible_label=want, label_lang=label_lang,
-                       disclosure_text=text)
+                       disclosure_text=text, disclosure_repeat=every)
 
 
 @app.post("/v1/mark/audio")
@@ -189,11 +195,12 @@ async def mark_audio(file: UploadFile = File(...), provider: str = Form(...), sy
                      system_version: str = Form(""), jurisdictions: str = Form("eu,ca,in,kr"),
                      deepfake: bool = Form(False), monthly_users: int = Form(0),
                      output_format: str = Form(""), audible_disclosure: str = Form("auto"),
-                     label_lang: str = Form("en"), disclosure_text: str = Form(""), org: str = Depends(org_for)):
+                     label_lang: str = Form("en"), disclosure_text: str = Form(""),
+                     disclosure_repeat: str = Form(""), org: str = Depends(org_for)):
     if not audio.available():
         raise HTTPException(501, "audio support is not installed on this server (needs ffmpeg)")
     opts = _audio_opts(provider, system, system_version, org, jurisdictions, deepfake, monthly_users,
-                       output_format, audible_disclosure, label_lang, disclosure_text)
+                       output_format, audible_disclosure, label_lang, disclosure_text, disclosure_repeat)
     data = await _read(file)
     try:
         out, receipt = sigil.mark_audio(data, opts)
@@ -249,11 +256,11 @@ async def job_mark_audio(file: UploadFile = File(...), provider: str = Form(...)
                          deepfake: bool = Form(False), monthly_users: int = Form(0),
                          output_format: str = Form(""), audible_disclosure: str = Form("auto"),
                          label_lang: str = Form("en"), disclosure_text: str = Form(""),
-                         org: str = Depends(org_for)):
+                         disclosure_repeat: str = Form(""), org: str = Depends(org_for)):
     if not audio.available():
         raise HTTPException(501, "audio support is not installed on this server (needs ffmpeg)")
     opts = _audio_opts(provider, system, system_version, org, jurisdictions, deepfake, monthly_users,
-                       output_format, audible_disclosure, label_lang, disclosure_text)
+                       output_format, audible_disclosure, label_lang, disclosure_text, disclosure_repeat)
     return await _submit_job("audio", file, opts)
 
 

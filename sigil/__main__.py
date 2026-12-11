@@ -48,6 +48,8 @@ def main(argv=None):
                            help="visible label (images/video) or spoken notice (audio)")
             s.add_argument("--lang", default="en", help="label / spoken notice language")
             s.add_argument("--disclosure-text", default=None, help="audio: custom spoken notice")
+            s.add_argument("--disclosure-repeat", type=float, default=None, metavar="SECONDS",
+                           help="audio: repeat the spoken notice about every SECONDS (>= 30)")
         if name == "rules":
             s.add_argument("--modality", default="image", choices=policy.MODALITIES)
     k = sub.add_parser("keys")
@@ -75,6 +77,7 @@ def main(argv=None):
                            monthly_users=a.monthly_users,
                            visible_label=None if a.label == "auto" else a.label == "on",
                            label_lang=a.lang, disclosure_text=a.disclosure_text,
+                           disclosure_repeat=a.disclosure_repeat,
                            output_format=Path(a.dst).suffix.lstrip(".").upper() or None)
         src = Path(a.src).read_bytes()
         if audio.sniff(src):

@@ -235,10 +235,12 @@ def _decode(path: Path, sr: int | None = None, channels: int | None = None) -> n
     return a.reshape(-1, channels) if channels else a
 
 
-def embed_file(src: Path, dst: Path, cid: int, key: bytes, fmt: str, prefix=None) -> dict:
+def embed_file(src: Path, dst: Path, cid: int, key: bytes, fmt: str, prefix=None, edit=None) -> dict:
     """Watermark ``src`` (any format ffmpeg reads) into ``dst`` as ``fmt`` (WAV/FLAC/MP3/M4A).
-    ``prefix(pcm, sr) -> pcm`` (optional) returns audio to put before the clip, e.g. a spoken notice;
-    the watermark is embedded after it is prepended, so it covers the whole output."""
+    ``prefix(pcm, sr) -> pcm`` (optional) returns audio to put before the clip, e.g. a spoken notice.
+    ``edit(pcm, sr) -> (pcm, meta)`` (optional) rewrites the clip (e.g. inserts repeated notices); its
+    ``meta`` comes back as ``info["edit"]``. The watermark is embedded after either, so it covers the
+    whole output."""
     info = probe(src)
     if info["duration"] > MAX_SECONDS:
         raise AudioError(f"audio too long ({info['duration']:.0f}s; max {MAX_SECONDS}s)")
@@ -249,6 +251,8 @@ def embed_file(src: Path, dst: Path, cid: int, key: bytes, fmt: str, prefix=None
         head = prefix(pcm, sr)
         prefix_seconds = len(head) / sr
         pcm = np.concatenate([head, pcm])
+    if edit is not None:
+        pcm, info["edit"] = edit(pcm, sr)
     pcm = embed_pcm(pcm, sr, cid, key)
     info["prefix_seconds"] = round(prefix_seconds, 3)
     muxer, codec = FORMATS[fmt]
