@@ -12,7 +12,8 @@ layout or codec maps onto the same chips:
 * Detection decodes to 16 kHz mono, whitens the spectrum (removes the host's colour), folds the
   signal modulo the period (every repeat adds up coherently, wherever the file was cut), finds the
   period phase by FFT cross-correlation with the sync template, then reads the 64 payload slots and
-  checks the CRC (Chase decoding: up to two of the weakest bits may be flipped). No timing
+  checks the CRC (Chase decoding: up to two of the weakest bits may be flipped; behind a strong sync
+  peak, a wider soft-decision search over three of the 16 weakest bits, see ``_chase_wide``). No timing
   information is needed, so trimmed clips still decode.
 
 Survives: MP3/AAC re-encodes at normal bitrates (64 kbps and up in tests), resampling (down to 8 kHz),
@@ -27,6 +28,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+from itertools import combinations
 from math import gcd
 from pathlib import Path
 
@@ -48,6 +50,12 @@ MIN_SECONDS = 3.0                    # reliable detection wants ~4 s or more
 MAX_SECONDS = 600
 Z_MIN = 7.0                          # sync peak significance (in std devs) needed before trusting a decode
 CHASE = 8                            # try flipping up to 2 of the 8 least reliable bits (37 CRC checks)
+# Wider soft-decision search, only behind a strong sync peak: up to 3 flips among the 16 least reliable bits
+# (697 CRC checks), keeping the word whose flipped bits carry the least evidence, and only if that evidence
+# is at most WIDE_PENALTY noise std devs (noise estimated from the 32 known sync slots). Unmarked audio stays
+# far below Z_WIDE, so this cannot raise the false-positive rate; on marked audio it trades a ~0.1-0.2%
+# chance of a wrong content ID (CRC-valid neighbour) for many more correct decodes at low SNR.
+CHASE_WIDE, FLIPS_WIDE, Z_WIDE, WIDE_PENALTY, WIDE_MARGIN = 16, 3, 8.0, 4.0, 1.0
 TIMEOUT = 300
 # Output formats Sigil writes (all carry C2PA). Inputs in any other format come back as WAV.
 FORMATS = {"WAV": ("wav", ["-c:a", "pcm_s16le"]), "FLAC": ("flac", ["-c:a", "flac"]),
@@ -156,7 +164,8 @@ def _whiten(x16: np.ndarray) -> np.ndarray:
 
 
 def detect_pcm(x16: np.ndarray, key: bytes = b"") -> dict:
-    """``x16``: mono float PCM at 16 kHz. Returns {'found', 'content_id', 'confidence', 'scheme', 'sync_z'}."""
+    """``x16``: mono float PCM at 16 kHz. Returns {'found', 'content_id', 'confidence', 'scheme', 'sync_z'}
+    (+ ``soft_decode: True`` when the ID needed the wider soft-decision search)."""
     miss = {"found": False, "content_id": None, "confidence": 0.0, "scheme": SCHEME, "sync_z": 0.0}
     x16 = np.asarray(x16, np.float64)
     if len(x16) < PERIOD or not np.any(x16):
@@ -176,12 +185,17 @@ def detect_pcm(x16: np.ndarray, key: bytes = b"") -> dict:
         if z < Z_MIN:
             break
         aligned = np.roll(fold, -int(tau)) * chips
-        soft = aligned.reshape(N_SLOTS, SLOT).sum(axis=1)[pay_slots]
-        hit = _chase(soft)
+        slots = aligned.reshape(N_SLOTS, SLOT).sum(axis=1)
+        soft = slots[pay_slots]
+        hit, wide = _chase(soft), False
+        if hit is None and z >= Z_WIDE:
+            hit, wide = _chase_wide(soft, _noise_sigma(np.roll(fold, -int(tau)), chips)), True
         if hit is not None:
             cid, flips = hit
             best = {"found": True, "content_id": f"{cid:012x}", "scheme": SCHEME, "sync_z": round(z, 1),
-                    "confidence": round(min(1.0, z / 15) * (1 - 0.15 * flips), 3)}
+                    "confidence": round(min(1.0, z / 15) * (1 - 0.15 * flips) * (0.8 if wide else 1.0), 3)}
+            if wide:
+                best["soft_decode"] = True   # ID recovered by the wider search: small chance it is a neighbour
             break
     return best or miss | {"sync_z": round(float((corr.max() - med) / sd), 1)}
 
@@ -203,6 +217,50 @@ def _chase(soft: np.ndarray) -> tuple[int, int] | None:
         if _crc16(cid.to_bytes(6, "big")) == crc:
             return cid, len(flip)
     return None
+
+
+def _noise_sigma(fold: np.ndarray, chips: np.ndarray) -> float:
+    """Std of one slot's correlation when the chips are misaligned (pure noise + host leakage):
+    the scale for judging how much evidence a flipped bit carries."""
+    sums = [(fold * np.roll(chips, s)).reshape(N_SLOTS, SLOT).sum(axis=1) for s in (61, 127, 191, 263, 331)]
+    v = np.concatenate(sums)
+    return float(1.4826 * np.median(np.abs(v - np.median(v)))) + 1e-12
+
+
+def _bits_to_word(bits: np.ndarray) -> int:
+    word = 0
+    for b in bits:
+        word = (word << 1) | int(b)
+    return word
+
+
+def _chase_wide(soft: np.ndarray, sigma: float) -> tuple[int, int] | None:
+    """Soft-decision list decode: among words that differ from the hard decision in at most FLIPS_WIDE of
+    the CHASE_WIDE weakest bits, take the CRC-valid one with the smallest total |soft| over its flipped
+    bits (the most likely word). Accept it only if that total is at most WIDE_PENALTY * sigma and the
+    runner-up valid word is at least WIDE_MARGIN * sigma less likely (CRC-16 words can be only 4 bits
+    apart, so two close candidates mean the decode is a coin flip)."""
+    n = len(soft)
+    base = _bits_to_word(soft > 0)
+    weak = [int(i) for i in np.argsort(np.abs(soft))[:CHASE_WIDE]]
+    found = []
+    for k in range(1, FLIPS_WIDE + 1):
+        for flip in combinations(weak, k):
+            pen = float(np.abs(soft[list(flip)]).sum())
+            if pen > (WIDE_PENALTY + WIDE_MARGIN) * sigma:
+                continue
+            word = base
+            for i in flip:
+                word ^= 1 << (n - 1 - i)
+            cid, crc = word >> 16, word & 0xFFFF
+            if _crc16(cid.to_bytes(6, "big")) == crc:
+                found.append((pen, cid, k))
+    found.sort()
+    if not found or found[0][0] > WIDE_PENALTY * sigma:
+        return None
+    if len(found) > 1 and found[1][0] - found[0][0] < WIDE_MARGIN * sigma:
+        return None
+    return found[0][1], found[0][2]
 
 
 # ---------- files (ffmpeg) ----------

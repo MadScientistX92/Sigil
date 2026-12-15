@@ -107,13 +107,36 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
   and SDK README updated. 6 new tests in `tests/test_speech.py` + SDK unit assertions. Build box note: espeak-ng is not
   preinstalled; `apt-get update && apt-get install -y espeak-ng` works (else the 13 TTS tests skip). 122 passing tests
 
+- **2026-12-15**: real-speech robustness run + soft-decision audio decoder (Next #4 slice). New
+  `bench/audio_robustness.py`: builds an espeak-ng TTS corpus (9 clips, 4-20 s, en/de/fr/es/ko/hi, 44.1 kHz stereo),
+  takes extra files with `--clips DIR` (music, recorded voice), marks each with N random IDs under the public key,
+  runs 16 transforms (MP3/AAC/Opus at several bitrates, 8 kHz mu-law, low-pass, volume, trim, 20/30 dB noise,
+  MP3->AAC, speed +2%) and prints success per attack x clip, wrong IDs and watermark/signal ratio. First run showed
+  real speech is weaker than the synthetic numbers (6 s clips failed Opus 32k and 30 dB noise; most failures had a
+  strong sync peak, z 8-16, but 3-7 payload bit errors: CRC-16 only, no ECC). Fix is detector-only (scheme
+  unchanged, all existing marks benefit): when the narrow Chase fails and sync z >= 8 (unmarked audio peaks ~5;
+  gate stays 7), `_chase_wide` tries up to 3 flips among the 16 weakest bits, keeps the CRC-valid word with the
+  least flipped evidence (in units of a noise sigma from misaligned-chip slot sums), and only accepts it if that is
+  <= 4 sigma and the runner-up is >= 1 sigma worse. Result flagged `soft_decode: true`, confidence x0.8. Same seed,
+  old vs new decoder: 430 -> 470 of 576 (Opus 32k 21->31/36, MP3 32k mono 23->30, 30 dB noise 27->33, AAC 64k
+  28->32, phone 30->33), 0 wrong IDs, 0 false positives. Tried and dropped: down-weighting quiet STFT bins/frames
+  (helps noise, hurts codecs). Wrong-ID risk: 2 of 336 on a harsher cached set (true word outside the search list,
+  so no acceptance rule can catch it), ~0.13% in simulation at per-bit SNR 2 (margin rule halved it); mark presence
+  is still right and a wrong 48-bit ID practically never hits a real record. README Honest limits now carries the
+  real-speech numbers. 18 new tests in `tests/test_audio_speech_corpus.py` (real-speech survival x5 codecs x2 IDs,
+  unmarked speech, decoder unit tests incl. ambiguity rejection, bench smoke). The 12-04 flaky soundtrack test
+  passed 6/6 alone after this. 140 passing tests
+
 ## Next (in priority order)
 1. Hosted public detector (free tier on Fly.io, Render or Hugging Face Spaces) so `/verify` has a public URL
 2. Production C2PA signing certificate from a C2PA-trusted CA (dev cert shows as "untrusted")
 3. Publish the JS SDK to npm: needs Maddy's npm account and a decision on the package name/scope
    (`@sigil-ai/sdk` is a placeholder); then drop `"private": true` in `sdk/js/package.json`
-4. Audio/video follow-ups: listening test of the audio mark and a robustness run on real TTS/music clips
-   (current numbers are from synthetic signals); spoken-notice follow-ups (native-speaker check of the
+4. Audio/video follow-ups: listening test of the audio mark (needs human ears); robustness on music and recorded
+   human voice (TTS speech done 2026-12-15: run `bench/audio_robustness.py --clips DIR` once there are licensed clips);
+   audio scheme v2 with real ECC (e.g. a BCH/convolutional code over the 64 slots, or more payload repeats) for short
+   (<8 s) clips, and/or registry-aided list decoding (pick the CRC-valid candidate that exists in the registry);
+   report 'mark present, ID unreadable' when sync z is high but no ID decodes; spoken-notice follow-ups (native-speaker check of the
    hi/ko/ja/other espeak voices or a better offline TTS; repeat + receipt timeline shipped 2026-12-11); speed/pitch tolerance
    (2026-12-01 finding: estimating the speed factor from the whitened signal's autocorrelation at the ~1.5 s mark
    period does NOT work: host self-similarity (repeated notes, pitch) outranks the mark's peak, true lag ranked
