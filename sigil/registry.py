@@ -5,8 +5,11 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
+
+import numpy as np
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS marks (
@@ -55,6 +58,8 @@ class Registry:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._ids_lock = threading.Lock()
+        self._ids, self._ids_rowid = np.empty(0, np.uint64), 0
 
     def record(self, *, content_id, org, modality, sha256, provider, system, system_version,
                created_at, jurisdictions, controls, ruleset, fingerprint=None):
@@ -74,6 +79,17 @@ class Registry:
     def get(self, content_id: str) -> dict | None:
         row = self.db.execute("SELECT * FROM marks WHERE content_id=?", (content_id,)).fetchone()
         return self._row(row)
+
+    def audio_ids(self) -> np.ndarray:
+        """Content IDs of everything that can carry the audio mark (audio and video), as uint64. Cached;
+        each call only reads rows added since the last one (marks are never deleted)."""
+        with self._ids_lock:
+            rows = self.db.execute("SELECT rowid, content_id FROM marks WHERE rowid > ? AND modality IN "
+                                   "('audio', 'video') ORDER BY rowid", (self._ids_rowid,)).fetchall()
+            if rows:
+                new = np.array([int(r["content_id"], 16) for r in rows], np.uint64)
+                self._ids, self._ids_rowid = np.concatenate([self._ids, new]), rows[-1]["rowid"]
+            return self._ids
 
     def by_hash(self, sha256: str) -> dict | None:
         row = self.db.execute("SELECT * FROM marks WHERE sha256=?", (sha256,)).fetchone()

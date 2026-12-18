@@ -102,7 +102,7 @@ def test_detect_combines_frames_and_audio(monkeypatch, tmp_path):
     au = {"found": True, "content_id": "bbb", "confidence": 0.9, "scheme": audio.SCHEME, "sync_z": 14.0}
     monkeypatch.setattr(video, "probe", lambda p: {"has_audio": True, "duration": 8})
     monkeypatch.setattr(video, "_detect_frames", lambda p, k, i: dict(fr))
-    monkeypatch.setattr(video, "_detect_audio", lambda p, k, i: dict(au))
+    monkeypatch.setattr(video, "_detect_audio", lambda p, k, i, known=None: dict(au))
     r = video.detect_file(tmp_path / "x", PUBLIC_KEY)
     assert r["content_id"] == "bbb" and r["found_in"] == ["audio"]     # 1 stray frame loses to a CRC'd audio id
     fr["frames_matched"] = 3

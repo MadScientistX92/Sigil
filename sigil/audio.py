@@ -15,6 +15,9 @@ layout or codec maps onto the same chips:
   checks the CRC (Chase decoding: up to two of the weakest bits may be flipped; behind a strong sync
   peak, a wider soft-decision search over three of the 16 weakest bits, see ``_chase_wide``). No timing
   information is needed, so trimmed clips still decode.
+* When the caller knows which content IDs exist (the registry), a decode with bit errors is first matched
+  against those IDs (``_match_known``), which tolerates far more errors than the CRC search can. A strong
+  sync peak without a readable ID is reported as ``mark_present`` instead of "nothing found".
 
 Survives: MP3/AAC re-encodes at normal bitrates (64 kbps and up in tests), resampling (down to 8 kHz),
 mono downmix, volume changes, trimming, low-pass at 4 kHz. Not covered: time-stretch, pitch-shift or
@@ -31,6 +34,7 @@ import subprocess
 from itertools import combinations
 from math import gcd
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 from scipy import signal
@@ -56,6 +60,10 @@ CHASE = 8                            # try flipping up to 2 of the 8 least relia
 # far below Z_WIDE, so this cannot raise the false-positive rate; on marked audio it trades a ~0.1-0.2%
 # chance of a wrong content ID (CRC-valid neighbour) for many more correct decodes at low SNR.
 CHASE_WIDE, FLIPS_WIDE, Z_WIDE, WIDE_PENALTY, WIDE_MARGIN = 16, 3, 8.0, 4.0, 1.0
+# Registry-aided decode: largest accepted chance that *any* registered ID matches a mark that is not its own.
+# The evidence needed therefore grows with the registry.
+KNOWN_FALSE_MATCH, KNOWN_MARGIN, KNOWN_CHUNK = 1e-6, 1.0, 1 << 16
+Z_PRESENT = 8.0                      # sync peak that counts as "a mark is there" even if no ID can be read
 TIMEOUT = 300
 # Output formats Sigil writes (all carry C2PA). Inputs in any other format come back as WAV.
 FORMATS = {"WAV": ("wav", ["-c:a", "pcm_s16le"]), "FLAC": ("flac", ["-c:a", "flac"]),
@@ -163,10 +171,15 @@ def _whiten(x16: np.ndarray) -> np.ndarray:
     return y[:len(x16)]
 
 
-def detect_pcm(x16: np.ndarray, key: bytes = b"") -> dict:
-    """``x16``: mono float PCM at 16 kHz. Returns {'found', 'content_id', 'confidence', 'scheme', 'sync_z'}
-    (+ ``soft_decode: True`` when the ID needed the wider soft-decision search)."""
-    miss = {"found": False, "content_id": None, "confidence": 0.0, "scheme": SCHEME, "sync_z": 0.0}
+def detect_pcm(x16: np.ndarray, key: bytes = b"", known: Callable[[], np.ndarray] | None = None) -> dict:
+    """``x16``: mono float PCM at 16 kHz. Returns {'found', 'content_id', 'confidence', 'scheme', 'sync_z',
+    'mark_present'}. ``found`` means a content ID was read; ``mark_present`` is also True when the keyed sync
+    pattern is clearly there but the ID is too damaged to read. ``known`` (optional) returns the registered
+    content IDs as a uint64 array; it is only called when the ID does not decode cleanly.
+    Extra flags: ``registry_match: True`` when the ID came from matching ``known``, ``soft_decode: True``
+    when it needed the wider soft-decision search."""
+    miss = {"found": False, "content_id": None, "confidence": 0.0, "scheme": SCHEME, "sync_z": 0.0,
+            "mark_present": False}
     x16 = np.asarray(x16, np.float64)
     if len(x16) < PERIOD or not np.any(x16):
         return miss
@@ -179,25 +192,81 @@ def detect_pcm(x16: np.ndarray, key: bytes = b"") -> dict:
     tmpl = np.repeat(sync_t, SLOT) * chips
     corr = np.fft.irfft(np.fft.rfft(fold) * np.conj(np.fft.rfft(tmpl)), PERIOD)
     med, sd = np.median(corr), corr.std() + 1e-12
-    best = None
     for tau in np.argsort(corr)[::-1][:3]:
         z = float((corr[tau] - med) / sd)
         if z < Z_MIN:
             break
-        aligned = np.roll(fold, -int(tau)) * chips
-        slots = aligned.reshape(N_SLOTS, SLOT).sum(axis=1)
-        soft = slots[pay_slots]
-        hit, wide = _chase(soft), False
-        if hit is None and z >= Z_WIDE:
-            hit, wide = _chase_wide(soft, _noise_sigma(np.roll(fold, -int(tau)), chips)), True
+        aligned = np.roll(fold, -int(tau))
+        soft = (aligned * chips).reshape(N_SLOTS, SLOT).sum(axis=1)[pay_slots]
+        hit = _decode_id(soft, z, lambda: _noise_sigma(aligned, chips), known)
         if hit is not None:
-            cid, flips = hit
-            best = {"found": True, "content_id": f"{cid:012x}", "scheme": SCHEME, "sync_z": round(z, 1),
-                    "confidence": round(min(1.0, z / 15) * (1 - 0.15 * flips) * (0.8 if wide else 1.0), 3)}
-            if wide:
-                best["soft_decode"] = True   # ID recovered by the wider search: small chance it is a neighbour
-            break
-    return best or miss | {"sync_z": round(float((corr.max() - med) / sd), 1)}
+            cid, factor, flag = hit
+            return miss | {"found": True, "content_id": f"{cid:012x}", "sync_z": round(z, 1), "mark_present": True,
+                           "confidence": round(min(1.0, z / 15) * factor, 3)} | ({flag: True} if flag else {})
+    z = float((corr.max() - med) / sd)
+    return miss | {"sync_z": round(z, 1), "mark_present": z >= Z_PRESENT}
+
+
+def _decode_id(soft: np.ndarray, z: float, sigma: Callable[[], float],
+               known: Callable[[], np.ndarray] | None) -> tuple[int, float, str | None] | None:
+    """(content id, confidence factor, result flag) from 64 soft bits, most trustworthy method first."""
+    hit = _chase(soft)
+    if hit is not None and hit[1] == 0:      # every bit right
+        return hit[0], 1.0, None
+    if known is not None:                    # before bit flipping: a CRC-16 neighbour can be the wrong ID
+        cid = _match_known(soft, known())
+        if cid is not None:
+            return cid, 0.9, "registry_match"
+    if hit is not None:
+        return hit[0], 1 - 0.15 * hit[1], None
+    if z >= Z_WIDE:
+        hit = _chase_wide(soft, sigma())     # small chance this is a neighbouring ID, hence the flag
+        if hit is not None:
+            return hit[0], (1 - 0.15 * hit[1]) * 0.8, "soft_decode"
+    return None
+
+
+_CRC_ZERO = _crc16(bytes(6))
+_CRC_BASIS = [_crc16((1 << i).to_bytes(6, "big")) ^ _CRC_ZERO for i in range(48)]
+
+
+def _codewords(cids: np.ndarray) -> np.ndarray:
+    """uint64 ``cid << 16 | crc16`` for many IDs at once (CRC is affine over GF(2), so XOR a per-bit basis)."""
+    cids = np.asarray(cids, np.uint64)
+    crc = np.full(cids.shape, _CRC_ZERO, np.uint64)
+    for i, b in enumerate(_CRC_BASIS):
+        crc ^= ((cids >> np.uint64(i)) & np.uint64(1)) * np.uint64(b)
+    return (cids << np.uint64(16)) | crc
+
+
+def _chance_log(unit: np.ndarray, score: float) -> float:
+    """Upper bound on log P(a random codeword scores >= ``score``): the Chernoff bound for a +-1 weighted sum,
+    min over t of sum(log cosh(t * a_i)) - t * score. Much tighter than a normal tail near the maximum score,
+    which is where the decision is made for large registries."""
+    t = np.geomspace(0.1, 200, 200)[:, None] * np.abs(unit)[None, :].astype(np.float64)
+    log_cosh = t + np.log1p(np.exp(-2 * t)) - np.log(2)
+    return float(min(0.0, (log_cosh.sum(axis=1) - np.geomspace(0.1, 200, 200) * score).min()))
+
+
+def _match_known(soft: np.ndarray, cids: np.ndarray) -> int | None:
+    """The registered ID whose 64-bit codeword best matches the soft bits, if the match can't be chance.
+    Score = correlation with the unit-norm soft bits (unrelated IDs: mean 0, std 1). The best one must be
+    unlikely enough to survive a union bound over all IDs and the 3 phases tried. Two registered IDs scoring within KNOWN_MARGIN of each other are refused."""
+    n, norm = len(cids), float(np.linalg.norm(soft))
+    if n == 0 or norm == 0:
+        return None
+    unit = (soft / norm).astype(np.float32)
+    top: dict[int, float] = {}
+    for i in range(0, n, KNOWN_CHUNK):
+        part = np.asarray(cids[i:i + KNOWN_CHUNK], np.uint64)
+        bits = np.unpackbits(_codewords(part).astype(">u8").view(np.uint8).reshape(-1, 8), axis=1)
+        score = bits.astype(np.float32) @ (2 * unit) - unit.sum()
+        for j in np.argsort(score)[-2:]:
+            top[int(part[j])] = float(score[j])
+    (cid, best), *rest = sorted(top.items(), key=lambda kv: -kv[1])
+    if _chance_log(unit, best) > np.log(KNOWN_FALSE_MATCH / (3 * n)) or (rest and best - rest[0][1] < KNOWN_MARGIN):
+        return None
+    return cid
 
 
 def _chase(soft: np.ndarray) -> tuple[int, int] | None:
@@ -322,6 +391,6 @@ def embed_file(src: Path, dst: Path, cid: int, key: bytes, fmt: str, prefix=None
     return info | {"channels": ch}
 
 
-def detect_file(path: Path, key: bytes) -> dict:
+def detect_file(path: Path, key: bytes, known: Callable[[], np.ndarray] | None = None) -> dict:
     _need()
-    return detect_pcm(_decode(path, FS, 1)[:, 0].astype(np.float64), key)
+    return detect_pcm(_decode(path, FS, 1)[:, 0].astype(np.float64), key, known)

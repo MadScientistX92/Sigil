@@ -187,6 +187,10 @@ export interface VerifyReport {
     scheme?: string;
     /** Video only: where the mark was found ("frames" and/or "audio"). */
     found_in?: ("frames" | "audio")[];
+    /** Audio/video: a Sigil mark is there. True with `found: false` means its content ID is too damaged to read. */
+    mark_present?: boolean;
+    /** Audio: the ID was recovered by matching the damaged mark against the server's registered IDs. */
+    registry_match?: boolean;
     [k: string]: unknown;
   };
   match_score?: number;

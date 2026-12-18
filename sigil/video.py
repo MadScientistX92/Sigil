@@ -200,23 +200,24 @@ def _pick(xs: list[float], k: int) -> list[float]:
     return [xs[int(i)] for i in np.linspace(0, len(xs) - 1, k)]
 
 
-def _detect_audio(path: Path, key: bytes, info: dict) -> dict | None:
+def _detect_audio(path: Path, key: bytes, info: dict, known=None) -> dict | None:
     if not info["has_audio"]:
         return None
     try:
-        return audio_mark.detect_file(path, key)
+        return audio_mark.detect_file(path, key, known)
     except audio_mark.AudioError:
         return None
 
 
-def detect_file(path: Path, key: bytes) -> dict:
+def detect_file(path: Path, key: bytes, known=None) -> dict:
     """Look for the Sigil watermark in keyframes, then evenly spaced frames, and in the audio track.
     Returns {'found', 'content_id', 'confidence', 'scheme', 'frames_checked', 'frames_matched', 'found_in',
-    'audio'}; ``found_in`` lists 'frames' and/or 'audio', ``audio`` is the audio detector's result (or None
-    when there is no audio track)."""
+    'mark_present', 'audio'}; ``found_in`` lists 'frames' and/or 'audio', ``audio`` is the audio detector's
+    result (or None when there is no audio track). ``mark_present`` is also True when the soundtrack clearly
+    carries a mark whose ID can't be read. ``known``: see ``audio.detect_pcm``."""
     info = probe(path)
     frames = _detect_frames(path, key, info)
-    aud = _detect_audio(path, key, info)
+    aud = _detect_audio(path, key, info, known)
     out = frames | {"found_in": ["frames"] if frames["found"] else [], "audio": aud}
     if aud and aud["found"]:
         if not frames["found"]:
@@ -226,7 +227,7 @@ def detect_file(path: Path, key: bytes) -> dict:
             out |= {"confidence": max(frames["confidence"], aud["confidence"]), "found_in": ["frames", "audio"]}
         elif frames["frames_matched"] < AGREE:     # one stray frame vs a CRC-checked audio decode
             out |= {"content_id": aud["content_id"], "confidence": aud["confidence"], "found_in": ["audio"]}
-    return out
+    return out | {"mark_present": bool(out["found"] or (aud and aud["mark_present"]))}
 
 
 def _detect_frames(path: Path, key: bytes, info: dict) -> dict:

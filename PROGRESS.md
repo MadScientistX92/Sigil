@@ -126,6 +126,19 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
   real-speech numbers. 18 new tests in `tests/test_audio_speech_corpus.py` (real-speech survival x5 codecs x2 IDs,
   unmarked speech, decoder unit tests incl. ambiguity rejection, bench smoke). The 12-04 flaky soundtrack test
   passed 6/6 alone after this. 140 passing tests
+- **2026-12-18**: registry-aided audio decoding + "mark present, ID unreadable" (Next #4 slice). When the audio ID has
+  bit errors, `audio._match_known` correlates the 64 soft bits with the codeword of every audio/video ID in the registry
+  (`Registry.audio_ids`, cached, reads only new rows) and takes the best one if a Chernoff bound on a chance match,
+  times 3 phases x registry size, is <= 1e-6 and no other ID scores within 1 sigma. Tried before the 1-2 bit flips and the wide
+  soft search, so it also replaces their wrong-ID risk when the mark is ours; error-free decodes never touch the registry. Wired through
+  `verify_audio` / `verify_video` (soundtrack); result flag `registry_match`. New `mark_present` on audio/video results: true
+  with `found: false` when sync z >= 8 but no ID decodes; report says AI-generated with its own verdict, layer
+  "detected, ID unreadable" (does not pass the watermark control). Scheme unchanged, so existing marks benefit. `bench/audio_robustness.py
+  --registry N`: 445/576 standalone -> 521 (1k IDs) / 515 (100k IDs), wrong IDs 1 -> 0. Note: the 12-15 code also scores 445, not 470, in
+  this build box (checked side by side), so the difference is the environment (cause not traced; compare only within
+  one run). A plain normal-tail threshold was too strict at 100k IDs (456/576), hence the Chernoff bound. ~1,900 unmarked / wrong-key
+  signals: max z 5.9. JS types, READMEs, Honest limits updated. 11 new tests in `tests/test_audio_registry.py`;
+  one stub in `test_video_audio.py` takes the new optional argument (assertions unchanged). 151 passing tests
 
 ## Next (in priority order)
 1. Hosted public detector (free tier on Fly.io, Render or Hugging Face Spaces) so `/verify` has a public URL
@@ -135,8 +148,8 @@ Engineering log for Sigil. Read this first when resuming work, and update it at 
 4. Audio/video follow-ups: listening test of the audio mark (needs human ears); robustness on music and recorded
    human voice (TTS speech done 2026-12-15: run `bench/audio_robustness.py --clips DIR` once there are licensed clips);
    audio scheme v2 with real ECC (e.g. a BCH/convolutional code over the 64 slots, or more payload repeats) for short
-   (<8 s) clips, and/or registry-aided list decoding (pick the CRC-valid candidate that exists in the registry);
-   report 'mark present, ID unreadable' when sync z is high but no ID decodes; spoken-notice follow-ups (native-speaker check of the
+   (<8 s) clips checked without the registry (registry-aided decoding and 'mark present, ID unreadable' shipped
+   2026-12-18; the same registry matching could be tried for the image/video frame mark); spoken-notice follow-ups (native-speaker check of the
    hi/ko/ja/other espeak voices or a better offline TTS; repeat + receipt timeline shipped 2026-12-11); speed/pitch tolerance
    (2026-12-01 finding: estimating the speed factor from the whitened signal's autocorrelation at the ~1.5 s mark
    period does NOT work: host self-similarity (repeated notes, pitch) outranks the mark's peak, true lag ranked

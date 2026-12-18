@@ -7,6 +7,7 @@ resampling, noise, trims, ...) and reports how often the right content ID comes 
 
     python bench/audio_robustness.py                       # espeak-ng corpus, 4 IDs per clip
     python bench/audio_robustness.py --ids 8 --clips ~/music --json out.json
+    python bench/audio_robustness.py --registry 1000       # verify like the server: ID is one of 1000 registered
 
 Needs ffmpeg (with libmp3lame/libopus) and espeak-ng. Numbers in README "Honest limits" come from here.
 """
@@ -136,11 +137,14 @@ def main(argv=None):
     ap.add_argument("--attacks", help="comma-separated subset of attack names")
     ap.add_argument("--voices", help="comma-separated subset of espeak-ng corpus clip names (e.g. en-f-12s)")
     ap.add_argument("--json", type=Path, help="write per-trial results here")
+    ap.add_argument("--registry", type=int, default=0,
+                    help="registry-aided decoding: the marked ID plus N-1 random decoy IDs are 'registered'")
     ap.add_argument("--seed", type=int, default=7)
     a = ap.parse_args(argv)
     rnd = random.Random(a.seed)
     attacks = {k: v for k, v in ATTACKS.items() if not a.attacks or k in a.attacks.split(",")}
     rows, t0 = [], time.time()
+    decoys = [int(x) for x in np.random.default_rng(a.seed).integers(0, 2 ** 48, max(a.registry - 1, 0))]
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         corpus = []
@@ -160,19 +164,21 @@ def main(argv=None):
         for name, clip in corpus:
             for _ in range(a.ids):
                 cid = rnd.getrandbits(48)
+                ids = np.array([cid, *decoys], np.uint64)
+                known = (lambda ids=ids: ids) if a.registry else None
                 d = tmp / f"{name}-{cid:x}"
                 d.mkdir()
                 m = mark(clip, d / "marked.flac", cid)
                 w = wsr_db(clip, m)
                 for an, fn in attacks.items():
                     try:
-                        r = audio.detect_file(fn(m, d, rnd.getrandbits(32)), KEY)
+                        r = audio.detect_file(fn(m, d, rnd.getrandbits(32)), KEY, known)
                         ok, wrong = r["found"] and r["content_id"] == f"{cid:012x}", r["found"] and \
                             r["content_id"] != f"{cid:012x}"
                         rows.append(dict(clip=name, cid=f"{cid:012x}", attack=an, ok=ok, wrong=wrong,
-                                         z=r["sync_z"], wsr=round(w, 1)))
+                                         present=r["mark_present"], z=r["sync_z"], wsr=round(w, 1)))
                     except Exception as e:  # an attack that can't run on this clip is reported, not fatal
-                        rows.append(dict(clip=name, cid=f"{cid:012x}", attack=an, ok=False, wrong=False,
+                        rows.append(dict(clip=name, cid=f"{cid:012x}", attack=an, ok=False, wrong=False, present=False,
                                          z=0.0, wsr=round(w, 1), error=str(e)[:120]))
                 print(f"  {name} {cid:012x} wsr {w:.1f} dB  {sum(r['ok'] for r in rows[-len(attacks):])}"
                       f"/{len(attacks)}", file=sys.stderr)
@@ -192,7 +198,9 @@ def main(argv=None):
     wrong = [r for r in rows if r["wrong"]]
     errs = [r for r in rows if r.get("error")]
     wsrs = sorted({(r["clip"], r["wsr"]) for r in rows})
-    print(f"\nwrong content IDs: {len(wrong)}   attack errors: {len(errs)}   "
+    unread = sum(r["present"] and not r["ok"] and not r["wrong"] for r in rows)
+    print(f"\nright IDs: {sum(r['ok'] for r in rows)}/{len(rows)}   mark seen but ID unreadable: {unread}")
+    print(f"wrong content IDs: {len(wrong)}   attack errors: {len(errs)}   "
           f"watermark/signal: {min(w for _, w in wsrs):.1f} to {max(w for _, w in wsrs):.1f} dB   "
           f"{time.time() - t0:.0f} s")
     if a.json:

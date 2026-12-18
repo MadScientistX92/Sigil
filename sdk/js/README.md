@@ -69,6 +69,8 @@ your own wording with `disclosureText`, repeat it through long audio with `discl
 `receipt.audible_disclosure.notices` says where each one went and how much it shifted the timeline), or turn it off with `audibleDisclosure: false` and handle it in your player;
 then `receipt.still_required.visible_label` says it is still needed. `verify` on a video reports
 `watermark.found_in` (`"frames"` and/or `"audio"`).
+For audio and video, `watermark.mark_present: true` with `found: false` means a Sigil mark is there but its ID is too
+damaged to read.
 
 ```ts
 const voice = await sigil.markAudio(wav, { provider: "Acme AI", system: "acme-tts", deepfake: true,

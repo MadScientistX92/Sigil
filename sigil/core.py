@@ -266,7 +266,7 @@ class Sigil:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "in"
             path.write_bytes(data)
-            wm = video.detect_file(path, PUBLIC_KEY)
+            wm = video.detect_file(path, PUBLIC_KEY, self.registry.audio_ids)
         c2 = provenance.read(data, "MP4") if data[4:8] == b"ftyp" else {
             "present": False, "ai_generated": False, "issuer": None, "generator": None,
             "valid_signature": None, "sigil": None, "validation": []}
@@ -276,7 +276,7 @@ class Sigil:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "in"
             path.write_bytes(data)
-            wm = audio.detect_file(path, PUBLIC_KEY)
+            wm = audio.detect_file(path, PUBLIC_KEY, self.registry.audio_ids)
         fmt = audio.sniff(data)
         c2 = provenance.read(data, "AUDIO_" + fmt) if fmt in audio.MIME else {
             "present": False, "ai_generated": False, "issuer": None, "generator": None,
@@ -288,10 +288,12 @@ class Sigil:
         record = record or self.registry.by_hash(hashlib.sha256(data).hexdigest())
         if not record and c2.get("sigil"):
             record = self.registry.get(c2["sigil"].get("content_id", ""))
-        ai = bool(c2["ai_generated"] or wm["found"] or record)
+        # audio/video: the mark is clearly there but its ID is too damaged to read
+        unreadable = bool(wm.get("mark_present") and not wm["found"])
+        ai = bool(c2["ai_generated"] or wm["found"] or unreadable or record)
         layers = {
             C2PA: "present" if c2["present"] else "missing",
-            WATERMARK: "present" if wm["found"] else "not detected",
+            WATERMARK: "present" if wm["found"] else "detected, ID unreadable" if unreadable else "not detected",
             IDENTIFIER: "present" if (wm["found"] or (c2.get("sigil") or {}).get("content_id")) else "missing",
             VISIBLE: "applied" if record and VISIBLE in (record.get("controls") or []) else "check manually",
         }
@@ -321,6 +323,9 @@ class Sigil:
             return "AI-generated: watermark found (provenance metadata was stripped)."
         if c2["present"] and c2["ai_generated"]:
             return f"AI-generated per C2PA manifest from {c2.get('generator') or c2.get('issuer')}."
+        if wm.get("mark_present"):
+            return ("AI-generated: a Sigil watermark is present, but the file is too short or degraded to read "
+                    "its content ID.")
         if c2["present"]:
             return "Has a C2PA manifest but it does not declare AI generation."
         return "No AI marking found. Absence of a mark does not prove the content is authentic."
